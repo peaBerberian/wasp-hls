@@ -227,12 +227,20 @@ impl MediaElementReference {
         )
     }
 
-    /// Whether either buffer has an append pending before this playlist position.
-    fn has_pending_append_before(&self, position: f64) -> bool {
-        [self.audio_buffer.as_ref(), self.video_buffer.as_ref()]
+    /// Buffered ranges, expected media and pending appends of each active buffer.
+    /// `None` while the ranges of an active buffer are unknown.
+    fn hole_fill_states(&self) -> Option<Vec<stall_resolver::HoleFillState>> {
+        [MediaType::Audio, MediaType::Video]
             .into_iter()
-            .flatten()
-            .any(|buffer| buffer.has_pending_append_before(position))
+            .filter_map(|media_type| self.buffer_for(media_type).map(|sb| (media_type, sb)))
+            .map(|(media_type, sb)| {
+                Some(stall_resolver::HoleFillState {
+                    ranges: self.buffered_ranges_for(media_type)?,
+                    expected: sb.expected_media(),
+                    pending_append_start: sb.pending_append_start(),
+                })
+            })
+            .collect()
     }
 
     /// Contiguous duration buffered ahead of the wanted position for this SourceBuffer.
@@ -744,11 +752,6 @@ impl MediaElementReference {
         if let Some(buffer) = self.buffer_mut_for(media_type) {
             buffer.set_expected_media(expected);
         }
-    }
-
-    /// What loading may still add to this buffer, `None` if there is no buffer for this type.
-    fn expected_media(&self, media_type: MediaType) -> Option<ExpectedMedia> {
-        self.buffer_for(media_type).map(|sb| sb.expected_media())
     }
 
     /// Get reference to SourceBuffer attached to this `MediaElementReference` for this
