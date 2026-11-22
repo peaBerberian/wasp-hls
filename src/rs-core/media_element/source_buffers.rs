@@ -165,14 +165,20 @@ impl SourceBuffer {
         !self.queue.is_empty()
     }
 
-    /// Whether an append could still fill data before this playlist position.
-    /// Include initialization appends as media may depend on them.
-    pub(super) fn has_pending_append_before(&self, position: f64) -> bool {
-        self.queue.iter().any(|operation| match operation {
-            SourceBufferQueueElement::PushMedia(info) => info.playlist_start < position,
-            SourceBufferQueueElement::PushInit(_) => true,
-            SourceBufferQueueElement::Remove { .. } | SourceBufferQueueElement::Emptying => false,
-        })
+    /// Earliest playlist position, in seconds, a pending append could still fill.
+    /// Initialization appends give negative infinity, as any media may depend on them.
+    /// `None` when no append is pending.
+    pub(super) fn pending_append_start(&self) -> Option<f64> {
+        self.queue
+            .iter()
+            .filter_map(|operation| match operation {
+                SourceBufferQueueElement::PushMedia(info) => Some(info.playlist_start),
+                SourceBufferQueueElement::PushInit(_) => Some(f64::NEG_INFINITY),
+                SourceBufferQueueElement::Remove { .. } | SourceBufferQueueElement::Emptying => {
+                    None
+                }
+            })
+            .reduce(f64::min)
     }
 
     /// Pushes a new initialization segment to the underlying `SourceBuffer.

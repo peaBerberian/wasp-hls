@@ -1,6 +1,6 @@
-use super::MediaElementReference;
+use super::{ExpectedMedia, MediaElementReference};
 use crate::{
-    bindings::{jsStartRebuffering, jsStopRebuffering, MediaType},
+    bindings::{jsStartRebuffering, jsStopRebuffering},
     utils::{logger::*, time_ranges::find_next_gap},
 };
 
@@ -88,17 +88,10 @@ pub(super) fn resolve(media: &mut MediaElementReference) {
     let buffer_hole = common
         .as_ref()
         .and_then(|ranges| find_next_gap(ranges, position));
-    // XXX TODO: Only the media types missing data in the hole should matter. Also, when one type's
-    // missing part will never be filled but another type's will, seek to the end of the part
-    // never filled instead of skipping the whole hole.
-    let can_skip_hole = buffer_hole.is_some_and(|(_, next_start)| {
-        [MediaType::Audio, MediaType::Video]
-            .into_iter()
-            .filter_map(|media_type| media.expected_media(media_type))
-            .all(|expected| expected.adds_nothing_before(next_start))
-            && !media.has_pending_append_before(next_start)
+    let skip_target = buffer_hole.and_then(|(end, _)| {
+        let states = media.hole_fill_states()?;
+        find_hole_skip_target(&states, end)
     });
-
     // readyState may stay at 2 while the last buffered frames are playing.
     let can_play_to_end = observation.ended()
         || (observation.ready_state() >= 2 && media.buffers_ended() && buffer_hole.is_none())
@@ -106,7 +99,7 @@ pub(super) fn resolve(media: &mut MediaElementReference) {
             && buffer_ahead >= observation.duration() - observation.current_time() - 0.001);
     let should_rebuffer = if can_play_to_end {
         false
-    } else if can_skip_hole {
+    } else if skip_target.is_some() {
         // Play toward the hole even below the normal resume threshold.
         buffer_ahead <= GAP_JUMP_DISTANCE
     } else if media.stall_resolver.is_rebuffering {
@@ -116,15 +109,146 @@ pub(super) fn resolve(media: &mut MediaElementReference) {
     };
 
     media.stall_resolver.set_rebuffering(should_rebuffer);
-    if let Some((end, next_start)) = buffer_hole {
-        if can_skip_hole && should_rebuffer && end - position <= GAP_JUMP_DISTANCE {
+    if let (Some((end, _)), Some(target)) = (buffer_hole, skip_target) {
+        if should_rebuffer && end - position <= GAP_JUMP_DISTANCE {
             log_warn!(
-                "Stall: Jumping over a browser buffer hole (p:{}, e:{}, n:{})",
+                "Stall: Jumping over a browser buffer hole (p:{}, e:{}, t:{})",
                 position,
                 end,
-                next_start
+                target
             );
-            media.seek(next_start + 0.01);
+            media.seek(target + 0.01);
         }
+    }
+}
+
+/// What a media buffer has and may still get, used to find what part of a hole stays empty.
+pub(super) struct HoleFillState {
+    /// Buffered ranges, in playlist seconds.
+    pub(super) ranges: Vec<(f64, f64)>,
+    /// What loading may still add.
+    pub(super) expected: ExpectedMedia,
+    /// Earliest position a pending append could fill, see `SourceBuffer::pending_append_start`.
+    pub(super) pending_append_start: Option<f64>,
+}
+
+impl HoleFillState {
+    /// End of the part from `position` that this buffer misses and will never get.
+    /// Returns `position` if it has or may still get data there, infinity if it never will.
+    fn empty_until(&self, position: f64) -> f64 {
+        if self
+            .ranges
+            .iter()
+            .any(|&(start, end)| start <= position && position < end)
+        {
+            return position;
+        }
+        let next_start = self
+            .ranges
+            .iter()
+            .map(|&(start, _)| start)
+            .find(|&start| start > position)
+            .unwrap_or(f64::INFINITY);
+        let expected = match self.pending_append_start {
+            Some(start) => self.expected.earliest(ExpectedMedia::From(start)),
+            None => self.expected,
+        };
+        match expected {
+            ExpectedMedia::Unknown => position,
+            ExpectedMedia::From(start) => next_start.min(start).max(position),
+            ExpectedMedia::Nothing => next_start,
+        }
+    }
+}
+
+/// Position after the part of a hole, starting at `hole_start`, that will stay empty.
+/// Each buffer only blocks playback where it misses data and will never get it. Returns `None`
+/// when nothing can be skipped or when the empty part has no end.
+fn find_hole_skip_target(states: &[HoleFillState], hole_start: f64) -> Option<f64> {
+    let mut position = hole_start;
+    loop {
+        // Skipping one buffer's empty part may land in another buffer's empty part.
+        let next = states
+            .iter()
+            .map(|state| state.empty_until(position))
+            .fold(position, f64::max);
+        if next.is_infinite() {
+            return None;
+        }
+        if next <= position {
+            return (position > hole_start).then_some(position);
+        }
+        position = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_hole_skip_target, ExpectedMedia, HoleFillState};
+
+    fn state(ranges: &[(f64, f64)], expected: ExpectedMedia) -> HoleFillState {
+        HoleFillState {
+            ranges: ranges.to_vec(),
+            expected,
+            pending_append_start: None,
+        }
+    }
+
+    #[test]
+    fn skips_the_whole_hole_when_nothing_fills_it() {
+        let states = [
+            state(&[(0., 10.), (12., 20.)], ExpectedMedia::Nothing),
+            state(&[(0., 10.), (12., 20.)], ExpectedMedia::From(20.)),
+        ];
+        assert_eq!(find_hole_skip_target(&states, 10.), Some(12.));
+    }
+
+    #[test]
+    fn ignores_buffers_with_data_in_the_hole() {
+        // Video may still load before 12 but has no hole there.
+        let states = [
+            state(&[(0., 10.), (12., 20.)], ExpectedMedia::Nothing),
+            state(&[(0., 20.)], ExpectedMedia::Unknown),
+        ];
+        assert_eq!(find_hole_skip_target(&states, 10.), Some(12.));
+    }
+
+    #[test]
+    fn stops_where_another_buffer_will_be_filled() {
+        let states = [
+            state(&[(0., 10.), (14., 20.)], ExpectedMedia::Nothing),
+            state(&[(0., 12.), (16., 20.)], ExpectedMedia::From(12.)),
+        ];
+        assert_eq!(find_hole_skip_target(&states, 10.), Some(14.));
+    }
+
+    #[test]
+    fn follows_empty_parts_across_buffers() {
+        let states = [
+            state(&[(0., 10.), (13., 20.)], ExpectedMedia::Nothing),
+            state(&[(0., 12.), (15., 20.)], ExpectedMedia::Nothing),
+        ];
+        assert_eq!(find_hole_skip_target(&states, 10.), Some(15.));
+    }
+
+    #[test]
+    fn does_not_skip_what_may_be_filled() {
+        let unknown = [
+            state(&[(0., 10.), (12., 20.)], ExpectedMedia::Unknown),
+            state(&[(0., 20.)], ExpectedMedia::Nothing),
+        ];
+        assert_eq!(find_hole_skip_target(&unknown, 10.), None);
+        let mut pending = state(&[(0., 10.), (12., 20.)], ExpectedMedia::Nothing);
+        pending.pending_append_start = Some(11.);
+        assert_eq!(find_hole_skip_target(&[pending], 10.), Some(11.));
+        let mut init = state(&[(0., 10.), (12., 20.)], ExpectedMedia::Nothing);
+        init.pending_append_start = Some(f64::NEG_INFINITY);
+        assert_eq!(find_hole_skip_target(&[init], 10.), None);
+    }
+
+    #[test]
+    fn does_not_skip_to_an_unknown_end() {
+        let states = [state(&[(0., 10.)], ExpectedMedia::Nothing)];
+        assert_eq!(find_hole_skip_target(&states, 10.), None);
     }
 }
