@@ -14,6 +14,7 @@
 - Don't jump over buffer holes while pending appends could still fill them
 - Don't get stuck on buffer holes after all segments have been loaded
 - Don't keep downloading the same segment if appending it leaves the same hole in the buffer
+- `segmentMaxRetry`, `multiVariantPlaylistMaxRetry` and `mediaPlaylistMaxRetry`: values above 2147483647, such as `Infinity`, now mean 2147483647 retries. Before, they could lead to no retry, infinite retries or an arbitrary retry count
 - Calling `load`, `stop` or `dispose` when a `playerStateChange` event announces `"Loading"` no longer loads the previous content in the background (`load`, `stop`) or throws (`dispose`)
 - Don't freeze or lose audio on raw AAC segments with ADTS frames of 2048 bytes or more
 - Don't freeze on ADTS frames announcing no payload
