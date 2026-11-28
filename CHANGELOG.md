@@ -11,6 +11,7 @@
 - Don't jump over buffer holes while pending appends could still fill them
 - Don't get stuck on buffer holes after all segments have been loaded
 - Don't keep downloading the same segment if appending it leaves the same hole in the buffer
+- `segmentMaxRetry`, `multiVariantPlaylistMaxRetry` and `mediaPlaylistMaxRetry`: values above 2147483647, such as `Infinity`, now mean 2147483647 retries. Before, they could lead to no retry, infinite retries or an arbitrary retry count
 
 ### Other
 
