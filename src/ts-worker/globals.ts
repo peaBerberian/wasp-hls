@@ -180,7 +180,7 @@ export function updateDispatcherConfig(
   }
   if (config.segmentMaxRetry !== undefined) {
     let maxRetry = Math.min(config.segmentMaxRetry, I32_MAX_VALUE);
-    maxRetry = Math.max(config.segmentMaxRetry, -1);
+    maxRetry = Math.max(maxRetry, -1);
     dispatcher.set_segment_request_max_retry(maxRetry);
   }
   if (config.segmentRequestTimeout !== undefined) {
@@ -194,7 +194,7 @@ export function updateDispatcherConfig(
   }
   if (config.multiVariantPlaylistMaxRetry !== undefined) {
     let maxRetry = Math.min(config.multiVariantPlaylistMaxRetry, I32_MAX_VALUE);
-    maxRetry = Math.max(config.multiVariantPlaylistMaxRetry, -1);
+    maxRetry = Math.max(maxRetry, -1);
     dispatcher.set_multi_variant_playlist_request_max_retry(maxRetry);
   }
   if (config.multiVariantPlaylistRequestTimeout !== undefined) {
@@ -214,7 +214,7 @@ export function updateDispatcherConfig(
   }
   if (config.mediaPlaylistMaxRetry !== undefined) {
     let maxRetry = Math.min(config.mediaPlaylistMaxRetry, I32_MAX_VALUE);
-    maxRetry = Math.max(config.mediaPlaylistMaxRetry, -1);
+    maxRetry = Math.max(maxRetry, -1);
     dispatcher.set_media_playlist_request_max_retry(maxRetry);
   }
   if (config.mediaPlaylistRequestTimeout !== undefined) {
