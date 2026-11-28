@@ -1078,9 +1078,15 @@ export function appendBuffer(
     );
   }
   if (isInit) {
-    // A new initialization segment replaces the previous one, even when we
-    // could not find any track information in it: the previous information
-    // may not apply to the next media segments.
+    if (initTrackInfoByTrackId === undefined) {
+      // The HLS specification requires a Movie Box with a Track Box for every
+      // Track Fragment Box of the corresponding media segments: without any
+      // usable track information, this initialization segment is broken.
+      return AppendBufferResult.error(
+        SegmentParsingErrorCode.UnknownError,
+        "Segment preparation error: invalid initialization segment: no usable track information",
+      );
+    }
     // TODO: In transmuxing step when possible?
     sourceBufferObj.lastInitTrackInfoByTrackId = initTrackInfoByTrackId;
   } else if (initTrackInfoByTrackId !== undefined) {

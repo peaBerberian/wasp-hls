@@ -9,6 +9,7 @@
 - Set a default track ID when transmuxing raw aac
 - Don't freeze on an fMP4 box with a 64-bit size of `0`
 - Report a `WaspSegmentParsingError` instead of leaving the player in a broken state when inspecting a segment throws (e.g. a malformed MPEG-TS segment)
+- Fail with a `WaspSegmentParsingError` on fMP4 initialization segments without usable track information, instead of reusing the one from the previous initialization segment
 
 ### Other
 

@@ -5,9 +5,20 @@ import setupPlayer from "../utils/player_setup";
 
 const TEST_TIMEOUT_MS = 60_000;
 
+/** Initialization segments with a box size smaller than its header. */
 const INVALID_BOX_SIZES = ["size-7", "largesize-0", "largesize-8"];
 
-async function expectSegmentParsingError(ctx, scenarioId, expectedMessage) {
+/** Initialization segments with valid box sizes but no usable track info. */
+const MISSING_TRACK_INFO = [
+  "no-moov",
+  "no-trak",
+  "no-tkhd",
+  "no-mdhd",
+  "unknown-tkhd-version",
+  "unknown-mdhd-version",
+];
+
+async function expectSegmentParsingError(ctx, scenarioId, expectedMessages) {
   const errorPromise = waitForPlayerEvent(ctx.player, "error");
   const stoppedPromise = waitForPlayerEvent(
     ctx.player,
@@ -20,8 +31,9 @@ async function expectSegmentParsingError(ctx, scenarioId, expectedMessage) {
   const [error] = await Promise.all([errorPromise, stoppedPromise]);
   expect(error.name).toBe("WaspSegmentParsingError");
   expect(error.code).toBe("SegmentParsingOtherError");
-  expect(error.message).toContain(expectedMessage);
-  expect(error.message).toContain("ISOBMFF: Size out of range");
+  for (const expectedMessage of expectedMessages) {
+    expect(error.message).toContain(expectedMessage);
+  }
   expect(ctx.player.getError()).toBe(error);
   expect(ctx.player.getPlayerState()).toBe("Error");
 }
@@ -36,7 +48,7 @@ describe("Segment parsing errors", function () {
       await expectSegmentParsingError(
         ctx,
         `fmp4-error-init-probe-${corruptionId}`,
-        "Segment inspection error",
+        ["Segment inspection error", "ISOBMFF: Size out of range"],
       );
     },
   );
@@ -48,7 +60,19 @@ describe("Segment parsing errors", function () {
       await expectSegmentParsingError(
         ctx,
         `fmp4-error-init-push-${corruptionId}`,
-        "invalid initialization segment",
+        ["invalid initialization segment", "ISOBMFF: Size out of range"],
+      );
+    },
+  );
+
+  it.each(MISSING_TRACK_INFO)(
+    "fails when pushing an init segment without usable track information (%s)",
+    { timeout: TEST_TIMEOUT_MS },
+    async (corruptionId) => {
+      await expectSegmentParsingError(
+        ctx,
+        `fmp4-error-init-push-${corruptionId}`,
+        ["invalid initialization segment", "no usable track information"],
       );
     },
   );

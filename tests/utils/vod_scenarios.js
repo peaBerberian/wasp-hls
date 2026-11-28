@@ -46,6 +46,12 @@ const SCENARIO_ENTRY_FILES = {
   "fmp4-error-init-push-size-7": "master.m3u8",
   "fmp4-error-init-push-largesize-0": "master.m3u8",
   "fmp4-error-init-push-largesize-8": "master.m3u8",
+  "fmp4-error-init-push-no-moov": "master.m3u8",
+  "fmp4-error-init-push-no-trak": "master.m3u8",
+  "fmp4-error-init-push-no-tkhd": "master.m3u8",
+  "fmp4-error-init-push-no-mdhd": "master.m3u8",
+  "fmp4-error-init-push-unknown-tkhd-version": "master.m3u8",
+  "fmp4-error-init-push-unknown-mdhd-version": "master.m3u8",
 };
 
 export function getVodScenarioUrl(scenarioId) {
