@@ -65,7 +65,7 @@ async function createProbeHarness({
         buffers.set(id, { mediaType, pending: [], end: mediaOffset });
         return { value: id };
       },
-      appendBuffer(bufferId, resourceId, hints) {
+      appendBuffer(bufferId, resourceId, isInit, hints) {
         const url = resourceUrls.get(resourceId);
         const buffer = buffers.get(bufferId);
         const fetches = requests
@@ -75,6 +75,7 @@ async function createProbeHarness({
           url,
           resourceId,
           bufferId,
+          isInit,
           hints: { ...hints },
           fetches,
         };

@@ -7,10 +7,13 @@
 - When a non-aligned segment replacement leads to the loss of frames, reload a segment with those instead of skipping over it
 - Re-request the needed initialization segment after a `QuotaExceededError`, as its append might have been cancelled
 - Set a default track ID when transmuxing raw aac
+- Don't freeze on an fMP4 box with a 64-bit size of `0`
+- Report a `WaspSegmentParsingError` instead of leaving the player in a broken state when inspecting a segment throws (e.g. a malformed MPEG-TS segment)
 
 ### Other
 
 - When a pushed segments leads to partial data in the buffer due to a `QuotaExceededError`, re-push that segment to prevent a hole in the buffer
+- Report fMP4 initialization segments whose box sizes are smaller than their header as a `WaspSegmentParsingError` before pushing them, instead of a `WaspSourceBufferError`
 
 ## v0.6.0 (2026-10-20)
 

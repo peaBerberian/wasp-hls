@@ -40,6 +40,12 @@ const SCENARIO_ENTRY_FILES = {
   "fmp4-error-master-without-variant": "master.m3u8",
   "fmp4-error-master-other-parsing-error": "master.m3u8",
   "fmp4-error-top-level-missing-extm3u": "master.m3u8",
+  "fmp4-error-init-probe-size-7": "playlist.m3u8",
+  "fmp4-error-init-probe-largesize-0": "playlist.m3u8",
+  "fmp4-error-init-probe-largesize-8": "playlist.m3u8",
+  "fmp4-error-init-push-size-7": "master.m3u8",
+  "fmp4-error-init-push-largesize-0": "master.m3u8",
+  "fmp4-error-init-push-largesize-8": "master.m3u8",
 };
 
 export function getVodScenarioUrl(scenarioId) {

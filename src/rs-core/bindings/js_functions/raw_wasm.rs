@@ -31,13 +31,14 @@ unsafe extern "C" {
     pub(super) fn __js_func__announce_variant_lock_status_change(variant_id: u32);
     /// Report the currently selected variant update.
     pub(super) fn __js_func__announce_variant_update(variant_id: u32);
-    /// Append one media segment to a SourceBuffer.
+    /// Append one initialization or media segment to a SourceBuffer.
     ///
     /// Notes:
     /// - The JS marshalling for this binding is intentionally still handwritten because the return payload is packed.
     pub(super) fn __js_func__append_buffer(
         source_buffer_id: SourceBufferId,
         segment_id: ResourceId,
+        is_init: u32,
         base_decode_time_start_hi: u32,
         base_decode_time_start_lo: u32,
         base_decode_time_start_timescale: u32,

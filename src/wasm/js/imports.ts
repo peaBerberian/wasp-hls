@@ -179,6 +179,7 @@ export function createWasmImports(bindings: HostBindings): WebAssembly.Imports {
         // params
         sourceBufferId: number,
         resourceId: number,
+        isInit: number,
         baseDecodeTimeStartHi: number,
         baseDecodeTimeStartLo: number,
         baseDecodeTimeStartTimescale: number,
@@ -198,7 +199,7 @@ export function createWasmImports(bindings: HostBindings): WebAssembly.Imports {
         errDescLenOut: number,
       ): number {
         return writeAppendBufferResult(
-          bindings.appendBuffer(sourceBufferId, resourceId, {
+          bindings.appendBuffer(sourceBufferId, resourceId, isInit !== 0, {
             baseDecodeTimeStartHi,
             baseDecodeTimeStartLo,
             baseDecodeTimeStartTimescale,

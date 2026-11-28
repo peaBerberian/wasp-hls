@@ -954,6 +954,7 @@ export function addSourceBuffer(
  * @param sourceBufferId - The identifier for the SourceBuffer on which the
  * segment should be pushed.
  * @param resourceId - The identifier of the segment to push.
+ * @param isInit - `true` if the segment is an initialization segment.
  * @param segmentHints - Potential supplementary context on the segment to
  * push, such as its base decode time.
  * @returns {Object}
@@ -961,6 +962,7 @@ export function addSourceBuffer(
 export function appendBuffer(
   sourceBufferId: SourceBufferId,
   resourceId: ResourceId,
+  isInit: boolean,
   segmentHints: SegmentHints,
 ): AppendBufferResult {
   let segment = jsMemoryResources.get(resourceId);
@@ -1060,9 +1062,28 @@ export function appendBuffer(
     }
   }
 
-  const initTrackInfoByTrackId = getInitTrackInfo(segment);
-  if (initTrackInfoByTrackId !== undefined) {
+  let initTrackInfoByTrackId;
+  try {
+    initTrackInfoByTrackId = getInitTrackInfo(segment);
+  } catch (err) {
+    const msg = formatErrMessage(err, "Unknown ISOBMFF parsing error");
+    if (isInit) {
+      return AppendBufferResult.error(
+        SegmentParsingErrorCode.UnknownError,
+        `Segment preparation error: invalid initialization segment: ${msg}`,
+      );
+    }
+    logger.warn(
+      `Worker: could not parse init information sb=${sourceBufferId} resource=${resourceId} err=${msg}`,
+    );
+  }
+  if (isInit) {
+    // A new initialization segment replaces the previous one, even when we
+    // could not find any track information in it: the previous information
+    // may not apply to the next media segments.
     // TODO: In transmuxing step when possible?
+    sourceBufferObj.lastInitTrackInfoByTrackId = initTrackInfoByTrackId;
+  } else if (initTrackInfoByTrackId !== undefined) {
     sourceBufferObj.lastInitTrackInfoByTrackId = initTrackInfoByTrackId;
   }
 
@@ -1070,10 +1091,17 @@ export function appendBuffer(
     segmentPreciseTiming === undefined &&
     sourceBufferObj.lastInitTrackInfoByTrackId
   ) {
-    const timeInfo = getTimeInformationFromMp4(
-      segment,
-      sourceBufferObj.lastInitTrackInfoByTrackId,
-    );
+    let timeInfo;
+    try {
+      timeInfo = getTimeInformationFromMp4(
+        segment,
+        sourceBufferObj.lastInitTrackInfoByTrackId,
+      );
+    } catch (err) {
+      logger.warn(
+        `Worker: could not parse segment timing sb=${sourceBufferId} resource=${resourceId} err=${formatErrMessage(err, "Unknown ISOBMFF parsing error")}`,
+      );
+    }
 
     if (timeInfo) {
       segmentPreciseTiming = {
@@ -1193,7 +1221,16 @@ export function inspectSegment(resourceId: ResourceId): {
     };
   }
 
-  const inspection = inspectProbeSegment(segment);
+  let inspection;
+  try {
+    inspection = inspectProbeSegment(segment);
+  } catch (err) {
+    return {
+      value: undefined,
+      errorCode: SegmentParsingErrorCode.UnknownError,
+      description: `Segment inspection error: ${formatErrMessage(err, "Unknown parsing error")}`,
+    };
+  }
   if (inspection === undefined) {
     return {
       value: undefined,

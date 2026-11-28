@@ -363,6 +363,7 @@ pub fn jsInspectSegment(
 pub fn jsAppendBuffer(
     source_buffer_id: SourceBufferId,
     segment: JsMemoryBlob,
+    is_init: bool,
     segment_hints: &SegmentHints,
 ) -> Result<Option<ParsedSegmentInfo>, (SegmentParsingErrorCode, Option<String>)> {
     let segment_id = segment.id();
@@ -381,6 +382,7 @@ pub fn jsAppendBuffer(
         __js_func__append_buffer(
             source_buffer_id,
             segment_id,
+            is_init as u32,
             (segment_hints.base_decode_time_start() >> 32) as u32,
             segment_hints.base_decode_time_start() as u32,
             segment_hints.base_decode_time_start_timescale(),

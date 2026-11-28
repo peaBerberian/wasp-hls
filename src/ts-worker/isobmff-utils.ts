@@ -629,7 +629,11 @@ function getNextBox(
     cursor += 8;
   }
 
-  if (boxSize < 8 || offset + boxSize > buf.length) {
+  if (boxSize < cursor - offset) {
+    // Smaller than its own header
+    throw new Error("ISOBMFF: Size out of range");
+  }
+  if (offset + boxSize > buf.length) {
     return [];
   }
   return [offset, cursor, offset + boxSize, boxName];
@@ -974,6 +978,14 @@ function getBoxOffsets(
     lastBoxSize = be4toi(buf, lastOffset);
     lastOffset += 4;
 
+    if (lastBoxSize === 4) {
+      // NOTE: A box with a 32-bit size of 4 is not valid ISOBMFF, as it is
+      // smaller than its own header. Yet some implementations (e.g. GPAC)
+      // accept it as a 4-byte filler, so we skip it like the RxPlayer does.
+      boxBaseOffset += 4;
+      continue;
+    }
+
     name = be4toi(buf, lastOffset);
     lastOffset += 4;
 
@@ -987,11 +999,16 @@ function getBoxOffsets(
       lastOffset += 8;
     }
 
-    if (lastBoxSize < 0) {
+    if (lastBoxSize < lastOffset - boxBaseOffset) {
+      // Smaller than its own header (this also prevents infinite loops)
       throw new Error("ISOBMFF: Size out of range");
     }
     if (name === boxName) {
       if (boxName === 0x75756964 /* === "uuid" */) {
+        if (lastBoxSize < lastOffset - boxBaseOffset + 16) {
+          // Too small to contain its 16-byte uuid name
+          throw new Error("ISOBMFF: Size out of range");
+        }
         lastOffset += 16; // Skip uuid name
       }
       return [boxBaseOffset, lastOffset, boxBaseOffset + lastBoxSize];

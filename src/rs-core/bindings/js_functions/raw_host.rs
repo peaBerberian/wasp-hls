@@ -50,13 +50,14 @@ pub(super) unsafe fn __js_func__announce_variant_update(_variant_id: u32) {
     non_wasm_binding_panic("__js_func__announce_variant_update")
 }
 
-/// Append one media segment to a SourceBuffer.
+/// Append one initialization or media segment to a SourceBuffer.
 ///
 /// Notes:
 /// - The JS marshalling for this binding is intentionally still handwritten because the return payload is packed.
 pub(super) unsafe fn __js_func__append_buffer(
     _source_buffer_id: SourceBufferId,
     _segment_id: ResourceId,
+    _is_init: u32,
     _base_decode_time_start_hi: u32,
     _base_decode_time_start_lo: u32,
     _base_decode_time_start_timescale: u32,

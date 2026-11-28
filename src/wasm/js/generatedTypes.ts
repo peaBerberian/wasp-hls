@@ -64,7 +64,7 @@ export interface HostBindings {
    */
   announceVariantUpdate(variantId: number | undefined): void;
   /**
-   * Append one media segment to a SourceBuffer.
+   * Append one initialization or media segment to a SourceBuffer.
    *
    * Notes:
    * - The JS marshalling for this binding is intentionally still handwritten because the return payload is packed.
@@ -72,6 +72,7 @@ export interface HostBindings {
   appendBuffer(
     sourceBufferId: number,
     resourceId: number,
+    isInit: boolean,
     segmentHints: SegmentHints,
   ): HostResult<AppendBufferValue, SegmentParsingErrorCode>;
   /**

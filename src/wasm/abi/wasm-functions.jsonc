@@ -112,7 +112,7 @@
     {
       "wasmSymbol": "__js_func__append_buffer",
       "doc": [
-        "Append one media segment to a SourceBuffer.",
+        "Append one initialization or media segment to a SourceBuffer.",
         "",
         "Notes:",
         "- The JS marshalling for this binding is intentionally still handwritten because the return payload is packed.",
@@ -122,6 +122,7 @@
         "args": [
           { "name": "sourceBufferId", "type": "number" },
           { "name": "resourceId", "type": "number" },
+          { "name": "isInit", "type": "boolean" },
           { "name": "segmentHints", "type": "SegmentHints" },
         ],
         "returnType": "HostResult<AppendBufferValue, SegmentParsingErrorCode>",
@@ -130,6 +131,7 @@
         "args": [
           { "name": "source_buffer_id", "type": "SourceBufferId" },
           { "name": "segment_id", "type": "ResourceId" },
+          { "name": "is_init", "type": "u32" },
           { "name": "base_decode_time_start_hi", "type": "u32" },
           { "name": "base_decode_time_start_lo", "type": "u32" },
           { "name": "base_decode_time_start_timescale", "type": "u32" },

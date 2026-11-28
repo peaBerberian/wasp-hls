@@ -162,7 +162,7 @@ impl SourceBuffer {
             self.id,
             self.typ
         );
-        match jsAppendBuffer(self.id, segment_data, &SegmentHints::new(0, 1, true)) {
+        match jsAppendBuffer(self.id, segment_data, true, &SegmentHints::new(0, 1, true)) {
             Err(err) => Err(PushSegmentError::from_js_append_buffer_error(
                 self.media_type,
                 err,
@@ -227,7 +227,7 @@ impl SourceBuffer {
         );
         self.queue
             .push_back(SourceBufferQueueElement::PushMedia(data.append_info));
-        let parsed = match jsAppendBuffer(self.id, data.segment_data, &segment_hints) {
+        let parsed = match jsAppendBuffer(self.id, data.segment_data, false, &segment_hints) {
             Err(err) => {
                 return Err(PushSegmentError::from_js_append_buffer_error(
                     self.media_type,

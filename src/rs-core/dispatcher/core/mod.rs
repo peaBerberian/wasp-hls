@@ -1514,6 +1514,8 @@ impl Dispatcher {
     fn on_init_segment_loaded(&mut self, data: JsMemoryBlob, media_type: MediaType, init_id: f64) {
         match self.media_element_ref.push_init_segment(media_type, data) {
             Err(x) => {
+                // TODO: When the initialization segment is invalid ISOBMFF, we could fall back to
+                // another variant instead of stopping the content.
                 let media_type = x.media_type();
                 let message = x.to_string();
                 log_warn!(

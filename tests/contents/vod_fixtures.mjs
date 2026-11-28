@@ -877,6 +877,7 @@ const SCENARIOS = {
       };
     },
   },
+  ...createInvalidInitScenarios(),
   "fmp4-error-top-level-missing-extm3u": {
     entryPath: "master.m3u8",
     recipeId: "fmp4-muxed-av",
@@ -894,6 +895,105 @@ const SCENARIOS = {
     },
   },
 };
+
+/**
+ * Create scenarios serving the `fmp4-audio-en` recipe with an invalid
+ * initialization segment: the size of its `mvhd` box, the first child of
+ * `moov`, is made smaller than its own header.
+ *
+ * Two kinds of scenarios are created for each corruption:
+ *   - `fmp4-error-init-probe-<corruption>`: a direct Media Playlist, without
+ *     codec information, so the initialization segment is first inspected as
+ *     a probe.
+ *   - `fmp4-error-init-push-<corruption>`: a Multivariant Playlist announcing
+ *     its codec, so the initialization segment is directly pushed.
+ * @returns {Record<string, object>}
+ */
+function createInvalidInitScenarios() {
+  const recipeId = "fmp4-audio-en";
+
+  // Each function rewrites the box header in place, at the given offset.
+  /** @type {Record<string, (data: Buffer, boxOffset: number) => void>} */
+  const invalidBoxSizes = {
+    // 32-bit size smaller than the 8-byte header
+    "size-7": (data, boxOffset) => {
+      data.writeUInt32BE(7, boxOffset);
+    },
+    // 64-bit size of `0`
+    "largesize-0": (data, boxOffset) => {
+      data.writeUInt32BE(1, boxOffset);
+      data.writeBigUInt64BE(0n, boxOffset + 8);
+    },
+    // 64-bit size smaller than the 16-byte header
+    "largesize-8": (data, boxOffset) => {
+      data.writeUInt32BE(1, boxOffset);
+      data.writeBigUInt64BE(8n, boxOffset + 8);
+    },
+  };
+
+  /** @type {Record<string, object>} */
+  const scenarios = {};
+  for (const [corruptionId, corrupt] of Object.entries(invalidBoxSizes)) {
+    const getInitResponse = async () => {
+      const response = await readGeneratedRecipeAssetResponse(
+        recipeId,
+        RECIPES[recipeId].initFileName,
+      );
+      if (response === null) {
+        return null;
+      }
+      const data = Buffer.from(response.body);
+      const boxOffset = data.indexOf("mvhd") - 4;
+      if (boxOffset < 0) {
+        throw new Error("No `mvhd` box found in the initialization segment");
+      }
+      corrupt(data, boxOffset);
+      return { ...response, body: data };
+    };
+
+    scenarios[`fmp4-error-init-probe-${corruptionId}`] = {
+      entryPath: "playlist.m3u8",
+      recipeId,
+      async getFile(relativePath) {
+        if (relativePath === "playlist.m3u8") {
+          return createRelativeMediaPlaylistResponse(
+            await readGeneratedMediaPlaylist(recipeId),
+          );
+        }
+        if (relativePath === RECIPES[recipeId].initFileName) {
+          return await getInitResponse();
+        }
+        return await readGeneratedRecipeAssetResponse(recipeId, relativePath);
+      },
+    };
+
+    scenarios[`fmp4-error-init-push-${corruptionId}`] = {
+      entryPath: "master.m3u8",
+      recipeId,
+      async getFile(relativePath) {
+        if (relativePath === "master.m3u8") {
+          return {
+            body:
+              "#EXTM3U\n" +
+              '#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.2"\n' +
+              "audio.m3u8\n",
+            contentType: CONTENT_TYPE_M3U8,
+          };
+        }
+        if (relativePath === "audio.m3u8") {
+          return createRelativeMediaPlaylistResponse(
+            await readGeneratedMediaPlaylist(recipeId),
+          );
+        }
+        if (relativePath === RECIPES[recipeId].initFileName) {
+          return await getInitResponse();
+        }
+        return await readGeneratedRecipeAssetResponse(recipeId, relativePath);
+      },
+    };
+  }
+  return scenarios;
+}
 
 /**
  * @param {string} scenarioId
