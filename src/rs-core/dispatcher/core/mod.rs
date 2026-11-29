@@ -1183,8 +1183,11 @@ impl Dispatcher {
         } else if needed_now.is_some() {
             ExpectedMedia::Unknown
         } else {
-            // TODO: When this start is inside a buffer hole but past/equal the buffer goal, it
-            // keeps the stall resolver waiting forever: the goal only moves with the playhead.
+            // When this start is inside a buffer hole, playback may jump to it, so loading can
+            // continue from there.
+            // TODO: Measure the buffer goal in buffered seconds instead, like hls.js? This
+            // segment would then be loaded while playback waits, instead of playback jumping
+            // to its start.
             selected
                 .needed_segments()
                 .and_then(|needed| needed.media_segment())
