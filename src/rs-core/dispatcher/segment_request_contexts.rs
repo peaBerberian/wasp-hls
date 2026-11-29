@@ -61,6 +61,14 @@ impl SegmentRequestContexts {
         self.contexts.values().any(predicate)
     }
 
+    /// Return a context matching the given predicate, if any.
+    pub(crate) fn find<F>(&self, predicate: F) -> Option<&PendingSegmentRequest>
+    where
+        F: Fn(&PendingSegmentRequest) -> bool,
+    {
+        self.contexts.values().find(|context| predicate(context))
+    }
+
     /// Return the ids for all contexts matching the given predicate.
     pub(crate) fn ids_matching<F>(&self, predicate: F) -> Vec<SegmentRequestId>
     where
@@ -97,6 +105,9 @@ pub(crate) enum PendingSegmentRequest {
         quality_context: SegmentQualityContext,
         /// Sequence information from the playlist.
         sequence_info: PlaylistSequenceInfo,
+        /// Start of the known gap just before that segment when it was requested, in playlist
+        /// seconds. `None` if there was none.
+        known_gap_start: Option<f64>,
     },
     /// This request concerns a "probe" request: we're loading a segment to know about a media's
     /// characteristics
