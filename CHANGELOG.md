@@ -14,6 +14,7 @@
 - Don't jump over buffer holes while pending appends could still fill them
 - Don't get stuck on buffer holes after all segments have been loaded
 - Don't keep downloading the same segment if appending it leaves the same hole in the buffer
+- `bufferGoal` now counts only buffered media, fixing playback that could stay stuck on a buffer hole longer than the buffer goal
 - `segmentMaxRetry`, `multiVariantPlaylistMaxRetry` and `mediaPlaylistMaxRetry`: values above 2147483647, such as `Infinity`, now mean 2147483647 retries. Before, they could lead to no retry, infinite retries or an arbitrary retry count
 - Calling `load`, `stop` or `dispose` when a `playerStateChange` event announces `"Loading"` no longer loads the previous content in the background (`load`, `stop`) or throws (`dispose`)
 - Don't freeze or lose audio on raw AAC segments with ADTS frames of 2048 bytes or more
@@ -26,6 +27,7 @@
 - Don't skip playable data before a buffer hole while rebuffering
 - When seeking, retry segments who have sensible partial data is missing from the buffer
 - Don't repeatedly jump over the same buffer hole while the previous seek is still pending
+- After a `QuotaExceededError`, lower the buffer goal used internally and keep less data ahead
 - Prefix all logs with a timestamp in milliseconds since page load, comparable between the main thread and the worker
 
 ## v0.6.0 (2026-10-20)

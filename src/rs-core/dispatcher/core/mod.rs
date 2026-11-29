@@ -25,7 +25,7 @@ use crate::{
     requester::{
         FinishedRequestType, PlaylistFileType, PlaylistRequestInfo, RetryResult, SegmentRequestInfo,
     },
-    segment_selector::{MostNeededSegmentInfo, NeededSegmentInfo, SegmentSelectionCandidate},
+    segment_selector::SegmentSelectionCandidate,
     utils::{logger::*, url::Url},
 };
 
@@ -34,6 +34,9 @@ mod startup;
 // Select slightly before the playhead to tolerate segment timing differences. Pending-request
 // checks must use the same margin, or they can cancel the segment selection just requested.
 const SEGMENT_SELECTION_MARGIN: f64 = 0.2;
+
+/// Lowest buffer goal, in seconds, that BufferFull errors can reduce it to.
+const MIN_REDUCED_BUFFER_GOAL: f64 = 5.;
 
 impl Dispatcher {
     /// Completely stop playback of the current content if one and free all its associated
@@ -457,13 +460,36 @@ impl Dispatcher {
                     selector.invalidate_media(info.playlist_id, info.sequence_info);
                 }
                 if code == PushedSegmentErrorCode::BufferFull {
+                    // The browser cannot hold the current goal: lower it by 20%.
+                    // TODO: Use an internal factor applied to the goal instead? Changing the goal
+                    // itself means a later `set_buffer_goal` silently undoes the reduction, and
+                    // the reduction stays for the next contents.
+                    let reduced_goal =
+                        (self.buffer_goal * 0.8).max(self.buffer_goal.min(MIN_REDUCED_BUFFER_GOAL));
+                    if reduced_goal < self.buffer_goal {
+                        log_warn!(
+                            "BufferFull error received for {}. Reducing the buffer goal to {}.",
+                            mt,
+                            reduced_goal
+                        );
+                        self.buffer_goal = reduced_goal;
+                        self.update_buffering_settings();
+                    }
                     let wanted_pos = self.media_element_ref.wanted_position();
                     let min_pos = if wanted_pos < 10. {
                         0.
                     } else {
                         wanted_pos - 10.
                     };
-                    let max_pos = wanted_pos + self.buffer_goal + 10.;
+                    // Remove what loading would not add back now: from the first chunk ahead
+                    // that doesn't fit the buffer goal lowered above.
+                    let max_pos = self
+                        .media_element_ref
+                        .inventory(mt)
+                        .iter()
+                        .map(|chunk| chunk.last_buffered_start())
+                        .find(|&start| start > wanted_pos && !self.fits_buffer_goal(mt, start))
+                        .unwrap_or(f64::INFINITY);
 
                     let has_segments_to_delete =
                         self.media_element_ref.inventory(mt).iter().any(|x| {
@@ -485,9 +511,6 @@ impl Dispatcher {
                             return;
                         }
                     }
-
-                    // TODO Dynamically reduce the buffer goal after repeated
-                    // BufferFull errors?
                 }
 
                 let message = match code {
@@ -540,13 +563,11 @@ impl Dispatcher {
             .media_element_ref
             .synchronize_with(observation)
             .collect();
-        // TODO: Use a separate memory setting, never lower than the buffer goal's end.
-        let forget_after = self.buffer_goal_end();
         for (media_type, buffered) in reported {
             if let Some(buffered) = buffered {
                 self.segment_selectors
                     .get_mut(media_type)
-                    .check_for_removed_data(&buffered, forget_after);
+                    .check_for_removed_data(&buffered);
             }
         }
         match reason {
@@ -637,6 +658,9 @@ impl Dispatcher {
     fn playback_conditions(&self, pl_store: &PlaylistStore) -> PlaybackConditions {
         // TODO: Do not count buffer that a track or variant change is about to flush.
         // The last playback observation may also still report it after a flush is queued.
+        // TODO: This level stops at the next hole, while the buffer goal counts media after it.
+        // Before a hole playback will jump, BOLA may then pick a lower quality than needed. Count
+        // media after holes that won't be filled?
         // TODO: If we introduce per-type BOLA, coordinate choices as a playable variant pair
         // and account for their combined bandwidth. For now both selectors share one ABR result.
         let buffer_level = [MediaType::Audio, MediaType::Video]
@@ -964,8 +988,8 @@ impl Dispatcher {
     /// Check that all pending initialization and media requests still correspond to the most
     /// needed segments.
     ///
-    /// Always cancel media requests outside the wanted buffer window. For useful requests,
-    /// only an urgent adaptive switch may replace a fetch in progress. Queued requests and
+    /// Always cancel media requests ending before the wanted position. For useful requests, only
+    /// an urgent adaptive switch may replace a fetch in progress. Queued requests and
     /// requests waiting for retry are reconsidered for every switch.
     ///
     /// Reconsider pending requests when playback conditions change, including seeks and
@@ -1000,17 +1024,13 @@ impl Dispatcher {
             return false;
         };
 
-        // Interrupt requests out of the wanted buffer window
+        // Interrupt requests for media playback has already passed
         // TODO: requester method like `retain_requests` or something taking a callback instead?
         let wanted_position = self.media_element_ref.wanted_position();
-        let goal_end = self.buffer_goal_end();
         if self
             .requester
             .pending_segment_time_info(media_type)
-            .is_some_and(|time_info| {
-                time_info.end() <= wanted_position - SEGMENT_SELECTION_MARGIN
-                    || !starts_before_goal_end(time_info.start(), goal_end)
-            })
+            .is_some_and(|time_info| time_info.end() <= wanted_position - SEGMENT_SELECTION_MARGIN)
         {
             self.abort_segment_requests_with_type(media_type);
             return false;
@@ -1047,7 +1067,7 @@ impl Dispatcher {
                 replacement_candidate,
                 self.media_element_ref.inventory(media_type),
             );
-        let Some(needed) = needed_before(&selected, goal_end) else {
+        let Some(needed) = selected.needed_segments() else {
             let refresh_id = selected.playlist_to_refresh();
             let waiting_for_playlist = pl_store.media_playlist(&refresh_id).is_none();
             self.follow_media_playlist(media_type, refresh_id);
@@ -1166,7 +1186,6 @@ impl Dispatcher {
         let addition_variant_id = addition_candidate.variant_id;
         let addition_context = addition_candidate.context;
         let replacement_context = replacement_candidate.context;
-        let goal_end = self.buffer_goal_end();
         let selected = self
             .segment_selectors
             .get_mut(media_type)
@@ -1176,15 +1195,17 @@ impl Dispatcher {
                 self.media_element_ref.inventory(media_type),
             );
         let refresh_id = selected.playlist_to_refresh();
-        let needed_now = needed_before(&selected, goal_end);
+        let needed_now = selected.needed_segments().filter(|needed| {
+            needed
+                .media_segment()
+                .is_some_and(|(media, _)| self.fits_buffer_goal(media_type, media.start()))
+        });
         // Stays `Unknown` while a segment is needed now, until a request for it is made below.
         let expected = if selected.loading_complete() {
             ExpectedMedia::Nothing
         } else if needed_now.is_some() {
             ExpectedMedia::Unknown
         } else {
-            // TODO: When this start is inside a buffer hole but past/equal the buffer goal, it
-            // keeps the stall resolver waiting forever: the goal only moves with the playhead.
             selected
                 .needed_segments()
                 .and_then(|needed| needed.media_segment())
@@ -1546,10 +1567,29 @@ impl Dispatcher {
         }
     }
 
-    /// Where the buffer goal stops asking for media, in playlist seconds. See
-    /// `starts_before_goal_end` for segments at this boundary.
-    fn buffer_goal_end(&self) -> f64 {
-        self.media_element_ref.wanted_position() + self.buffer_goal.max(0.)
+    /// Whether a segment of this type starting at `start`, in playlist seconds, fits in the
+    /// buffer goal: the media playback has before reaching it is under the goal.
+    ///
+    /// That media is what the inventory holds between the wanted position and `start`, including
+    /// pushes in progress. Holes count as nothing, as playback cannot play through them.
+    // TODO: With a buffer goal of 0, no segment is ever loaded, not even the one containing the
+    // wanted position. That segment should always be loadable, e.g. when `start <= wanted`.
+    fn fits_buffer_goal(&self, media_type: MediaType, start: f64) -> bool {
+        let wanted_position = self.media_element_ref.wanted_position();
+        // Chunks are in chronological order and don't overlap. Those still being pushed have
+        // their announced times as buffered bounds.
+        let mut media_before = 0.;
+        for chunk in self.media_element_ref.inventory(media_type) {
+            if chunk.last_buffered_start() >= start {
+                break;
+            }
+            let media_start = chunk.last_buffered_start().max(wanted_position);
+            let media_end = chunk.last_buffered_end().min(start);
+            if media_start < media_end {
+                media_before += media_end - media_start;
+            }
+        }
+        media_before < self.buffer_goal.max(0.)
     }
 }
 
@@ -1649,31 +1689,6 @@ fn sync_media_source_duration(pl_store: &PlaylistStore, media_element: &MediaEle
         // TODO: To perhaps isolate in compatibility related-code to make it clearer.
         media_element.set_duration(u32::MAX as f64);
     }
-}
-
-/// Return the selected segments only if they start before `goal_end`, in playlist seconds.
-fn needed_before<'s, 'a>(
-    selected: &'s MostNeededSegmentInfo<'a>,
-    goal_end: f64,
-) -> Option<&'s NeededSegmentInfo<'a>> {
-    selected.needed_segments().filter(|needed| {
-        needed
-            .media_segment()
-            .is_some_and(|(media, _)| starts_before_goal_end(media.start(), goal_end))
-    })
-}
-
-/// Whether a segment starting at `start` should be loaded under a buffer goal ending at
-/// `goal_end`, in playlist seconds.
-///
-/// Both scheduling and cancellation of pending requests use this, so a segment accepted by one
-/// is never rejected by the other. A segment starting exactly at `goal_end` adds nothing within
-/// the goal and is not loaded.
-// TODO: With a buffer goal of 0, `goal_end` is the wanted position, so a segment starting
-// exactly there (e.g. at 0 on startup) is never loaded. The segment containing the wanted
-// position should always be loadable, e.g. `start <= wanted || start < goal_end`.
-fn starts_before_goal_end(start: f64, goal_end: f64) -> bool {
-    start < goal_end
 }
 
 #[cfg(test)]
@@ -2216,79 +2231,50 @@ video.m3u8
     }
 
     #[test]
-    fn scheduling_and_cancellation_agree_at_the_buffer_goal_end() {
+    fn started_requests_survive_a_lower_buffer_goal() {
         let mut text = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
         for number in 0..10 {
             text.push_str(&format!("#EXTINF:4,\nseg-{number}.m4s\n"));
         }
         text.push_str("#EXT-X-ENDLIST\n");
-        // The next segment to load starts at 8 and the playhead stays at 4.
-        for (buffer_goal, scheduled) in [(4., false), (4.1, true)] {
-            let mut dispatcher = dispatcher_with_abr_playlists(Some(4), 0.);
-            let store = dispatcher.playlist_store.as_mut().unwrap();
-            let variant_ids: Vec<_> = store.available_variants().iter().map(|v| v.id()).collect();
-            for variant_id in variant_ids {
-                let id = store
-                    .media_playlist_id_for_variant(variant_id, MediaType::Video)
-                    .unwrap();
-                store
-                    .update_media_playlist(
-                        &id,
-                        text.as_bytes(),
-                        Url::new("https://example.com/media.m3u8".into()),
-                    )
-                    .unwrap();
-                let list = store.media_playlist(&id).unwrap().segment_list();
-                for segment in &list.media()[..2] {
-                    dispatcher
-                        .segment_selectors
-                        .get_mut(MediaType::Video)
-                        .validate_media(
-                            id,
-                            segment.sequence_info(),
-                            segment.start(),
-                            segment.end(),
-                        );
-                }
-            }
-            dispatcher.buffer_goal = buffer_goal;
-            // This fixture has no media offset; provide the wanted playlist position.
-            dispatcher.media_element_ref.seek(4.);
-            dispatcher.requester.lock_segment_requests();
-            for _ in 0..3 {
-                let _ = dispatcher
-                    .media_element_ref
-                    .synchronize_with(MediaObservation::new(
-                        PlaybackTickReason::RegularInterval,
-                        4.,
-                        4,
-                        JsTimeRanges::new(vec![0., 8.]),
-                        false,
-                        false,
-                        false,
-                        40.,
-                        None,
-                        Some(JsTimeRanges::new(vec![0., 8.])),
-                        0,
-                    ));
+        let mut dispatcher = dispatcher_with_abr_playlists(Some(4), 0.);
+        let store = dispatcher.playlist_store.as_mut().unwrap();
+        let variant_ids: Vec<_> = store.available_variants().iter().map(|v| v.id()).collect();
+        for variant_id in variant_ids {
+            let id = store
+                .media_playlist_id_for_variant(variant_id, MediaType::Video)
+                .unwrap();
+            store
+                .update_media_playlist(
+                    &id,
+                    text.as_bytes(),
+                    Url::new("https://example.com/media.m3u8".into()),
+                )
+                .unwrap();
+            let list = store.media_playlist(&id).unwrap().segment_list();
+            for segment in &list.media()[..2] {
                 dispatcher
                     .segment_selectors
-                    .advance_position(4. - super::SEGMENT_SELECTION_MARGIN);
-                dispatcher.check_requested_segments_still_needed();
-                let recommendation = dispatcher.compute_optimal_variant();
-                dispatcher.schedule_next_segment_for_type(MediaType::Video, recommendation);
-                let pending_start = |dispatcher: &Dispatcher| {
-                    dispatcher
-                        .requester
-                        .pending_segment_time_info(MediaType::Video)
-                        .map(|time_info| time_info.start())
-                };
-                assert_eq!(pending_start(&dispatcher), scheduled.then_some(8.));
-                // A segment scheduled here must survive the next pending-request check.
-                dispatcher.check_requested_segments_still_needed();
-                assert_eq!(pending_start(&dispatcher), scheduled.then_some(8.));
+                    .get_mut(MediaType::Video)
+                    .validate_media(id, segment.sequence_info(), segment.start(), segment.end());
             }
         }
+        let pending_start = |dispatcher: &Dispatcher| {
+            dispatcher
+                .requester
+                .pending_segment_time_info(MediaType::Video)
+                .map(|time_info| time_info.start())
+        };
+        dispatcher.buffer_goal = 30.;
+        dispatcher.requester.lock_segment_requests();
+        let recommendation = dispatcher.compute_optimal_variant();
+        dispatcher.schedule_next_segment_for_type(MediaType::Video, recommendation);
+        assert_eq!(pending_start(&dispatcher), Some(8.));
+
+        // The goal only decides when to start loading: a started request is kept.
+        dispatcher.buffer_goal = 0.;
+        dispatcher.check_requested_segments_still_needed();
+        assert_eq!(pending_start(&dispatcher), Some(8.));
     }
 
     #[test]
