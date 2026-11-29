@@ -32,8 +32,8 @@ Returning a segment doesn't advance the cursor past it. The caller has to
 
 `segment_loading_history.rs` remembers which segments were already supplied.
 It prevents repeated downloads and decides when removed data should be loaded again.
-The caller limits its memory with a position after which supplied segments with
-no reported data are forgotten.
+Its memory is bounded by the playlists: it only holds supplied segments, and drops
+those with no reported data once playback passes them.
 
 For regular playback, `advance_position` updates the base position while keeping
 the cursor. After a seek or buffer flush, `restart_from_position` makes selection

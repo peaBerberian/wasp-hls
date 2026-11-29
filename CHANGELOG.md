@@ -27,6 +27,7 @@
 - Don't skip playable data before a buffer hole while rebuffering
 - When seeking, retry segments who have sensible partial data is missing from the buffer
 - Don't repeatedly jump over the same buffer hole while the previous seek is still pending
+- Don't stay stuck on a buffer hole that won't be filled when it is longer than the buffer goal
 - Prefix all logs with a timestamp in milliseconds since page load, comparable between the main thread and the worker
 
 ## v0.6.0 (2026-10-20)

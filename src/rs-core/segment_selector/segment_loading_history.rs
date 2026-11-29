@@ -66,6 +66,8 @@ struct SegmentHistoryEntry {
     /// A restart has occurred since the last supply. Also consider parts of the segment
     /// that have never been observed buffered when deciding whether to retry.
     reconsider_initial_holes: bool,
+    /// An observation was received since the last supply.
+    observed: bool,
 }
 
 impl SegmentHistoryEntry {
@@ -95,21 +97,13 @@ impl SegmentHistoryEntry {
 }
 
 impl SegmentLoadingHistory {
-    /// Return the earliest position to reconsider after data loss, a restart, or forgetting
-    /// entries with no reported data starting after `forget_after`. All positions are in
-    /// playlist time.
+    /// Return the earliest position to reconsider after data loss or a restart. All positions
+    /// are in playlist time.
     ///
-    /// `forget_after` only limits memory. Forgetting an entry also loses its protection against
-    /// reload loops.
-    // TODO: Limit memory by count instead: keep at most N entries with no reported data,
-    // forgetting the ones furthest ahead of `needed_from` first. This would remove the last
-    // position limit given by the caller.
-    pub(super) fn synchronize(
-        &mut self,
-        buffered: &[(f64, f64)],
-        needed_from: f64,
-        forget_after: f64,
-    ) -> Option<f64> {
+    /// Entries with no reported data are dropped once they end at or before `needed_from`.
+    /// Others are kept: entries only come from supplied segments, so memory is bounded by the
+    /// playlists.
+    pub(super) fn synchronize(&mut self, buffered: &[(f64, f64)], needed_from: f64) -> Option<f64> {
         let latest_buffered = self.latest_buffered.get_or_insert_default();
         latest_buffered.clear();
         for &(start, end) in buffered {
@@ -132,17 +126,36 @@ impl SegmentLoadingHistory {
                     entry.buffered.add(start, end);
                 }
             }
+            entry.observed = true;
             if !has_current_coverage {
-                if entry.start > forget_after {
-                    first_position =
-                        Some(first_position.map_or(entry.start, |p| p.min(entry.start)));
-                    return false;
-                }
                 return entry.end > needed_from;
             }
             true
         });
         first_position
+    }
+
+    /// Whether this segment was supplied, an observation since then showed none of its data, and
+    /// it won't be loaded again from `needed_from`, in playlist seconds.
+    pub(super) fn is_lost(
+        &self,
+        playlist_id: MediaPlaylistPermanentId,
+        sequence_info: PlaylistSequenceInfo,
+        needed_from: f64,
+    ) -> bool {
+        let Some(latest_buffered) = self.latest_buffered.as_ref() else {
+            return false;
+        };
+        self.entries
+            .iter()
+            .find(|entry| entry.playlist_id == playlist_id && entry.sequence_info == sequence_info)
+            .is_some_and(|entry| {
+                entry.observed
+                    && !latest_buffered
+                        .into_iter()
+                        .any(|range| range.start() < entry.end && range.end() > entry.start)
+                    && !entry.needs_loading(Some(latest_buffered), needed_from)
+            })
     }
 
     /// Whether a loading attempt is allowed from the given position.
@@ -220,6 +233,7 @@ impl SegmentLoadingHistory {
             // do not look like fresh removal on every observation.
             entry.buffered.clear();
             entry.reconsider_initial_holes = false;
+            entry.observed = false;
         } else {
             self.entries.push(SegmentHistoryEntry {
                 playlist_id,
@@ -228,6 +242,7 @@ impl SegmentLoadingHistory {
                 end,
                 buffered: TimeRanges::new(),
                 reconsider_initial_holes: false,
+                observed: false,
             });
         }
     }
@@ -307,13 +322,13 @@ mod tests {
         let playlist_id = MediaPlaylistPermanentId::new_for_test(1);
         let sequence_info = PlaylistSequenceInfo::new(1, 0);
         history.insert(playlist_id, sequence_info, 0., 12.);
-        history.synchronize(&[(0., 12.)], 0., 30.);
-        history.synchronize(&[(0., 4.), (8., 12.)], 0., 30.);
+        history.synchronize(&[(0., 12.)], 0.);
+        history.synchronize(&[(0., 4.), (8., 12.)], 0.);
         assert!(history.needs_loading(playlist_id, sequence_info, 0.));
         assert_eq!(history.first_position_to_reload(0.), Some(0.));
-        history.synchronize(&[(0., 4.), (8., 12.)], 0., 30.);
+        history.synchronize(&[(0., 4.), (8., 12.)], 0.);
         assert!(history.needs_loading(playlist_id, sequence_info, 0.));
-        history.synchronize(&[(0., 12.)], 0., 30.);
+        history.synchronize(&[(0., 12.)], 0.);
         assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
     }
 
@@ -326,7 +341,7 @@ mod tests {
         // Unordered and overlapping ranges must merge without filling the hole.
         let ranges = [(8., 12.), (0., 3.), (2., 4.)];
         for _ in 0..2 {
-            history.synchronize(&ranges, 0., 30.);
+            history.synchronize(&ranges, 0.);
             assert_eq!(
                 (&history.entries[0].buffered)
                     .into_iter()
@@ -337,7 +352,7 @@ mod tests {
             assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
         }
         // Newly seen data may fill part of the hole, but not all of it.
-        history.synchronize(&[(0., 5.), (7., 12.)], 0., 30.);
+        history.synchronize(&[(0., 5.), (7., 12.)], 0.);
         assert_eq!(
             (&history.entries[0].buffered)
                 .into_iter()
@@ -346,10 +361,10 @@ mod tests {
             vec![(0., 5.), (7., 12.)]
         );
         assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
-        history.synchronize(&[(0., 3.), (7., 12.)], 0., 30.);
+        history.synchronize(&[(0., 3.), (7., 12.)], 0.);
         assert!(history.needs_loading(playlist_id, sequence_info, 0.));
         history.insert(playlist_id, sequence_info, 0., 12.);
-        history.synchronize(&[(0., 3.), (7., 12.)], 0., 30.);
+        history.synchronize(&[(0., 3.), (7., 12.)], 0.);
         assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
     }
 
@@ -359,12 +374,12 @@ mod tests {
         let playlist_id = MediaPlaylistPermanentId::new_for_test(1);
         let sequence_info = PlaylistSequenceInfo::new(1, 0);
         history.insert(playlist_id, sequence_info, 0., 12.);
-        history.synchronize(&[(0., 12.)], 0., 30.);
-        history.synchronize(&[(0., 4.), (4.2, 12.)], 0., 30.);
+        history.synchronize(&[(0., 12.)], 0.);
+        history.synchronize(&[(0., 4.), (4.2, 12.)], 0.);
         assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
-        history.synchronize(&[(0., 4.), (8., 12.)], 9., 30.);
+        history.synchronize(&[(0., 4.), (8., 12.)], 9.);
         assert!(!history.needs_loading(playlist_id, sequence_info, 9.));
-        history.synchronize(&[(0., 4.), (8., 12.)], 6., 30.);
+        history.synchronize(&[(0., 4.), (8., 12.)], 6.);
         assert!(history.needs_loading(playlist_id, sequence_info, 0.));
     }
 
@@ -381,8 +396,8 @@ mod tests {
         ] {
             let mut history = SegmentLoadingHistory::default();
             history.insert(playlist_id, sequence_info, 0., 12.);
-            history.synchronize(&[(0., 12.)], 0., 30.);
-            assert_eq!(history.synchronize(&current, 20., 30.), None);
+            history.synchronize(&[(0., 12.)], 0.);
+            assert_eq!(history.synchronize(&current, 20.), None);
             assert!(!history.needs_loading(playlist_id, sequence_info, boundary));
             assert_eq!(history.first_position_to_reload(boundary), None);
             assert!(history.needs_loading(playlist_id, sequence_info, boundary - 0.1));
@@ -398,13 +413,13 @@ mod tests {
         let sequence_info = PlaylistSequenceInfo::new(1, 0);
         history.insert(playlist_id, sequence_info, 8., 12.);
         for _ in 0..3 {
-            history.synchronize(&[], 4., 30.);
+            history.synchronize(&[], 4.);
             assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
             assert_eq!(history.first_position_to_reload(0.), None);
         }
-        assert_eq!(history.synchronize(&[], 11.9, 30.), None);
+        assert_eq!(history.synchronize(&[], 11.9), None);
         assert!(history.contains(playlist_id, sequence_info));
-        assert_eq!(history.synchronize(&[], 12., 30.), None);
+        assert_eq!(history.synchronize(&[], 12.), None);
         assert!(!history.contains(playlist_id, sequence_info));
     }
 
@@ -414,17 +429,17 @@ mod tests {
         let playlist_id = MediaPlaylistPermanentId::new_for_test(1);
         let sequence_info = PlaylistSequenceInfo::new(1, 0);
         history.insert(playlist_id, sequence_info, 8., 12.);
-        history.synchronize(&[(8., 12.)], 4., 30.);
-        assert_eq!(history.synchronize(&[], 4., 30.), Some(8.));
+        history.synchronize(&[(8., 12.)], 4.);
+        assert_eq!(history.synchronize(&[], 4.), Some(8.));
         assert!(history.needs_loading(playlist_id, sequence_info, 0.));
         assert!(history.contains(playlist_id, sequence_info));
         // Merely proposing a retry must not consume it: an existing request may
         // still be in progress, or selection may choose a different segment.
-        history.synchronize(&[], 4., 30.);
+        history.synchronize(&[], 4.);
         assert!(history.needs_loading(playlist_id, sequence_info, 0.));
         history.insert(playlist_id, sequence_info, 8., 12.);
         for _ in 0..3 {
-            history.synchronize(&[], 4., 30.);
+            history.synchronize(&[], 4.);
             assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
             assert_eq!(history.first_position_to_reload(0.), None);
         }
@@ -433,8 +448,8 @@ mod tests {
 
         // Complete disappearance bypasses the 0.5s tolerance, including across the wanted position.
         history.insert(playlist_id, sequence_info, 8., 12.);
-        history.synchronize(&[(8., 8.25)], 4., 30.);
-        assert_eq!(history.synchronize(&[], 8.1, 30.), Some(8.));
+        history.synchronize(&[(8., 8.25)], 4.);
+        assert_eq!(history.synchronize(&[], 8.1), Some(8.));
     }
 
     #[test]
@@ -443,14 +458,14 @@ mod tests {
         let playlist_id = MediaPlaylistPermanentId::new_for_test(1);
         let sequence_info = PlaylistSequenceInfo::new(1, 0);
         history.insert(playlist_id, sequence_info, 8., 12.);
-        history.synchronize(&[(8., 12.)], 4., 30.);
-        history.synchronize(&[(8., 10.)], 4., 30.);
+        history.synchronize(&[(8., 12.)], 4.);
+        history.synchronize(&[(8., 10.)], 4.);
         assert!(history.needs_loading(playlist_id, sequence_info, 0.));
         history.insert(playlist_id, sequence_info, 8., 12.);
-        history.synchronize(&[(8., 10.)], 4., 30.);
-        history.synchronize(&[(8., 10.)], 4., 30.);
+        history.synchronize(&[(8., 10.)], 4.);
+        history.synchronize(&[(8., 10.)], 4.);
         assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
-        history.synchronize(&[(8., 9.)], 4., 30.);
+        history.synchronize(&[(8., 9.)], 4.);
         assert!(history.needs_loading(playlist_id, sequence_info, 0.));
     }
 
@@ -460,7 +475,7 @@ mod tests {
         let playlist_id = MediaPlaylistPermanentId::new_for_test(1);
         let sequence_info = PlaylistSequenceInfo::new(1, 0);
         history.insert(playlist_id, sequence_info, 8., 12.);
-        history.synchronize(&[(0., 20.)], 4., 30.);
+        history.synchronize(&[(0., 20.)], 4.);
         assert_eq!(
             (&history.entries[0].buffered)
                 .into_iter()
@@ -469,7 +484,7 @@ mod tests {
             vec![(8., 12.)]
         );
         // Removing data outside this segment does not require reloading it.
-        history.synchronize(&[(8., 12.)], 4., 30.);
+        history.synchronize(&[(8., 12.)], 4.);
         assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
     }
 
@@ -480,8 +495,8 @@ mod tests {
         let sequence_info = PlaylistSequenceInfo::new(1, 0);
         history.insert(playlist_id, sequence_info, 8., 12.);
         for _ in 0..3 {
-            history.synchronize(&[(8., 12.)], 4., 30.);
-            history.synchronize(&[], 4., 30.);
+            history.synchronize(&[(8., 12.)], 4.);
+            history.synchronize(&[], 4.);
             assert!(history.needs_loading(playlist_id, sequence_info, 0.));
             history.insert(playlist_id, sequence_info, 8., 12.);
         }
@@ -493,12 +508,12 @@ mod tests {
         let playlist_id = MediaPlaylistPermanentId::new_for_test(1);
         let sequence_info = PlaylistSequenceInfo::new(1, 0);
         history.insert(playlist_id, sequence_info, 8., 12.);
-        history.synchronize(&[(8., 12.)], 4., 30.);
-        history.synchronize(&[(8., 11.8)], 4., 30.);
+        history.synchronize(&[(8., 12.)], 4.);
+        history.synchronize(&[(8., 11.8)], 4.);
         assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
-        history.synchronize(&[(9., 12.)], 10., 30.);
+        history.synchronize(&[(9., 12.)], 10.);
         assert!(!history.needs_loading(playlist_id, sequence_info, 10.));
-        history.synchronize(&[(9., 12.)], 4., 30.);
+        history.synchronize(&[(9., 12.)], 4.);
         assert!(history.needs_loading(playlist_id, sequence_info, 0.));
     }
 
@@ -540,26 +555,26 @@ mod tests {
         let later = PlaylistSequenceInfo::new(2, 0);
         history.insert(playlist_id, earlier, 0., 4.);
         history.insert(playlist_id, later, 4., 8.);
-        history.synchronize(&[(0., 8.)], 0., 30.);
+        history.synchronize(&[(0., 8.)], 0.);
 
         // Advancing playback does not discard buffered segments, even when partial.
-        assert_eq!(history.synchronize(&[(2., 8.)], 20., 30.), None);
+        assert_eq!(history.synchronize(&[(2., 8.)], 20.), None);
         assert!(history.contains(playlist_id, earlier));
         assert!(history.contains(playlist_id, later));
-        assert_eq!(history.synchronize(&[(4., 8.)], 20., 30.), None);
+        assert_eq!(history.synchronize(&[(4., 8.)], 20.), None);
         assert!(!history.contains(playlist_id, earlier));
         assert!(history.contains(playlist_id, later));
 
         // A seek back makes loss after the new wanted position relevant again.
-        assert_eq!(history.synchronize(&[(6., 8.)], 4., 30.), Some(4.));
+        assert_eq!(history.synchronize(&[(6., 8.)], 4.), Some(4.));
         assert!(history.contains(playlist_id, later));
-        // Empty entries outside the window are forgotten, even ahead of playback.
-        assert_eq!(history.synchronize(&[], 0., 3.), Some(4.));
-        assert!(!history.contains(playlist_id, later));
+        // Empty entries ahead of playback are kept.
+        assert_eq!(history.synchronize(&[], 0.), Some(4.));
+        assert!(history.contains(playlist_id, later));
     }
 
     #[test]
-    fn empty_entry_retention_includes_segments_overlapping_the_needed_window() {
+    fn empty_entries_are_kept_until_playback_passes_them() {
         let playlist_id = MediaPlaylistPermanentId::new_for_test(1);
         let sequence_info = PlaylistSequenceInfo::new(1, 0);
         for (start, end, retained) in [
@@ -568,57 +583,55 @@ mod tests {
             (6., 10., true),
             (8., 12., true),
             (12., 16., true),
-            (12.25, 16., false),
+            (100., 104., true),
         ] {
             for previously_buffered in [false, true] {
                 let mut history = SegmentLoadingHistory::default();
                 history.insert(playlist_id, sequence_info, start, end);
                 if previously_buffered {
-                    history.synchronize(&[(start, end)], 0., 30.);
+                    history.synchronize(&[(start, end)], 0.);
                 }
-                let reconsider = history.synchronize(&[], 8., 12.);
+                history.synchronize(&[], 8.);
                 assert_eq!(history.contains(playlist_id, sequence_info), retained);
-                if start > 12. {
-                    // Even an entry never observed as buffered must rewind a cursor past it.
-                    assert_eq!(reconsider, Some(start));
-                }
             }
         }
     }
 
     #[test]
-    fn buffered_entries_outside_the_needed_window_survive_until_empty() {
+    fn buffered_entries_behind_playback_survive_until_empty() {
         let playlist_id = MediaPlaylistPermanentId::new_for_test(1);
         let earlier = PlaylistSequenceInfo::new(1, 0);
         let later = PlaylistSequenceInfo::new(2, 0);
         let mut history = SegmentLoadingHistory::default();
         history.insert(playlist_id, earlier, 0., 4.);
         history.insert(playlist_id, later, 16., 20.);
-        history.synchronize(&[(0., 4.), (16., 20.)], 8., 12.);
-        history.synchronize(&[(1., 4.), (16., 19.)], 8., 12.);
+        history.synchronize(&[(0., 4.), (16., 20.)], 8.);
+        history.synchronize(&[(1., 4.), (16., 19.)], 8.);
         assert!(history.contains(playlist_id, earlier));
         assert!(history.contains(playlist_id, later));
-        assert_eq!(history.synchronize(&[], 8., 12.), Some(16.));
-        assert!(history.entries.is_empty());
+        assert_eq!(history.synchronize(&[], 8.), Some(16.));
+        assert!(!history.contains(playlist_id, earlier));
+        assert!(history.contains(playlist_id, later));
     }
 
     #[test]
-    fn repeated_position_changes_do_not_accumulate_empty_entries() {
+    fn repeated_position_changes_keep_entries_bounded_by_the_playlist() {
         let playlist_id = MediaPlaylistPermanentId::new_for_test(1);
         let mut history = SegmentLoadingHistory::default();
         for iteration in 0..40 {
             let needed_from = if iteration % 2 == 0 { 0. } else { 1000. };
             for offset in 0..20 {
                 let start = needed_from + f64::from(offset) * 4.;
+                // The same playlist segments are supplied again after each position change.
                 history.insert(
                     playlist_id,
-                    PlaylistSequenceInfo::new(iteration * 20 + offset, 0),
+                    PlaylistSequenceInfo::new((start / 4.) as u32, 0),
                     start,
                     start + 4.,
                 );
             }
-            history.synchronize(&[], needed_from, needed_from + 8.);
-            assert_eq!(history.entries.len(), 3);
+            history.synchronize(&[], needed_from);
+            assert!(history.entries.len() <= 40);
         }
     }
 
@@ -628,21 +641,21 @@ mod tests {
         let sequence_info = PlaylistSequenceInfo::new(1, 0);
         let mut history = SegmentLoadingHistory::default();
         history.insert(playlist_id, sequence_info, 0., 4.);
-        history.synchronize(&[(0., 4.)], 0., 8.);
+        history.synchronize(&[(0., 4.)], 0.);
         for start in [0.125, 0.25, 0.5] {
-            assert_eq!(history.synchronize(&[(start, 4.)], 0., 8.), None);
+            assert_eq!(history.synchronize(&[(start, 4.)], 0.), None);
             assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
         }
-        assert_eq!(history.synchronize(&[(0.75, 4.)], 0., 8.), Some(0.));
+        assert_eq!(history.synchronize(&[(0.75, 4.)], 0.), Some(0.));
         assert!(history.needs_loading(playlist_id, sequence_info, 0.125));
         assert!(!history.needs_loading(playlist_id, sequence_info, 0.25));
 
         history.insert(playlist_id, sequence_info, 0., 4.);
         for _ in 0..3 {
-            assert_eq!(history.synchronize(&[(0.75, 4.)], 0., 8.), None);
+            assert_eq!(history.synchronize(&[(0.75, 4.)], 0.), None);
             assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
         }
-        assert_eq!(history.synchronize(&[(1.5, 4.)], 0., 8.), Some(0.));
+        assert_eq!(history.synchronize(&[(1.5, 4.)], 0.), Some(0.));
         assert!(history.needs_loading(playlist_id, sequence_info, 0.));
     }
 
@@ -654,12 +667,12 @@ mod tests {
             let mut history = SegmentLoadingHistory::default();
             history.insert(playlist_id, sequence_info, 0., 4.);
             for _ in 0..3 {
-                assert_eq!(history.synchronize(&initial, 0., 8.), None);
+                assert_eq!(history.synchronize(&initial, 0.), None);
                 assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
             }
-            assert_eq!(history.synchronize(&[(0., 4.)], 0., 8.), None);
+            assert_eq!(history.synchronize(&[(0., 4.)], 0.), None);
             assert!(!history.needs_loading(playlist_id, sequence_info, 0.));
-            assert_eq!(history.synchronize(&[(1., 4.)], 0., 8.), Some(0.));
+            assert_eq!(history.synchronize(&[(1., 4.)], 0.), Some(0.));
             assert!(history.needs_loading(playlist_id, sequence_info, 0.));
         }
     }
@@ -672,16 +685,16 @@ mod tests {
         let mut history = SegmentLoadingHistory::default();
         history.insert(first_playlist, sequence_info, 0., 4.);
         history.insert(second_playlist, sequence_info, 0., 4.);
-        history.synchronize(&[(0., 4.)], 0., 8.);
-        history.synchronize(&[(2., 4.)], 0., 8.);
+        history.synchronize(&[(0., 4.)], 0.);
+        history.synchronize(&[(2., 4.)], 0.);
         assert!(history.needs_loading(first_playlist, sequence_info, 0.));
         assert!(history.needs_loading(second_playlist, sequence_info, 0.));
 
         history.insert(second_playlist, sequence_info, 0., 4.);
-        history.synchronize(&[(2., 4.)], 0., 8.);
+        history.synchronize(&[(2., 4.)], 0.);
         assert!(history.needs_loading(first_playlist, sequence_info, 0.));
         assert!(!history.needs_loading(second_playlist, sequence_info, 0.));
-        history.synchronize(&[(0., 4.)], 0., 8.);
+        history.synchronize(&[(0., 4.)], 0.);
         assert!(!history.needs_loading(first_playlist, sequence_info, 0.));
         assert!(!history.needs_loading(second_playlist, sequence_info, 0.));
     }
@@ -698,18 +711,18 @@ mod tests {
         ] {
             let mut history = SegmentLoadingHistory::default();
             history.insert(playlist, sequence, 0., 4.);
-            history.synchronize(&ranges, 0., 8.);
+            history.synchronize(&ranges, 0.);
             assert!(!history.needs_loading(playlist, sequence, 0.));
             history.reconsider();
             assert!(history.contains(playlist, sequence));
             for _ in 0..3 {
-                assert_eq!(history.synchronize(&ranges, 0., 8.), Some(0.));
+                assert_eq!(history.synchronize(&ranges, 0.), Some(0.));
                 assert!(history.needs_loading(playlist, sequence, 0.));
                 assert_eq!(history.first_position_to_reload(0.), Some(0.));
             }
             history.insert(playlist, sequence, 0., 4.);
             for _ in 0..3 {
-                assert_eq!(history.synchronize(&ranges, 0., 8.), None);
+                assert_eq!(history.synchronize(&ranges, 0.), None);
                 assert!(!history.needs_loading(playlist, sequence, 0.));
             }
             history.reconsider();
@@ -729,14 +742,14 @@ mod tests {
         ] {
             let mut history = SegmentLoadingHistory::default();
             history.insert(playlist, sequence, 0., 4.);
-            history.synchronize(&ranges, 0., 8.);
+            history.synchronize(&ranges, 0.);
             history.reconsider();
             assert!(!history.needs_loading(playlist, sequence, 0.));
         }
         let mut history = SegmentLoadingHistory::default();
         history.insert(playlist, sequence, 0., 4.);
-        history.synchronize(&[(2., 4.)], 0., 8.);
-        history.synchronize(&[(0., 4.)], 0., 8.);
+        history.synchronize(&[(2., 4.)], 0.);
+        history.synchronize(&[(0., 4.)], 0.);
         history.reconsider();
         assert!(!history.needs_loading(playlist, sequence, 0.));
     }
@@ -747,7 +760,7 @@ mod tests {
         let sequence = PlaylistSequenceInfo::new(1, 0);
         let mut history = SegmentLoadingHistory::default();
         history.insert(playlist, sequence, 0., 4.);
-        history.synchronize(&[(2., 4.)], 3., 8.);
+        history.synchronize(&[(2., 4.)], 3.);
         history.reconsider();
         assert!(!history.needs_loading(playlist, sequence, 3.));
         assert!(!history.needs_loading(playlist, sequence, 1.5));
@@ -763,14 +776,14 @@ mod tests {
         let mut history = SegmentLoadingHistory::default();
         history.insert(playlist, first, 0., 4.);
         history.insert(playlist, second, 4., 8.);
-        history.synchronize(&[(2., 6.)], 0., 12.);
+        history.synchronize(&[(2., 6.)], 0.);
         history.reconsider();
         history.insert(playlist, first, 0., 4.);
-        history.synchronize(&[(2., 6.)], 0., 12.);
+        history.synchronize(&[(2., 6.)], 0.);
         assert!(!history.needs_loading(playlist, first, 0.));
         assert!(history.needs_loading(playlist, second, 0.));
-        history.synchronize(&[(0., 6.)], 0., 12.);
-        history.synchronize(&[(2., 6.)], 0., 12.);
+        history.synchronize(&[(0., 6.)], 0.);
+        history.synchronize(&[(2., 6.)], 0.);
         assert!(history.needs_loading(playlist, first, 0.));
     }
 
@@ -780,18 +793,18 @@ mod tests {
         let sequence = PlaylistSequenceInfo::new(1, 0);
         let mut history = SegmentLoadingHistory::default();
         history.insert(playlist, sequence, 8., 12.);
-        history.synchronize(&[(10., 12.)], 0., 20.);
+        history.synchronize(&[(10., 12.)], 0.);
         history.reconsider();
         assert!(history.needs_loading(playlist, sequence, 8.));
 
         // Any quality can fill the hole before the retry is supplied.
-        assert_eq!(history.synchronize(&[(8., 12.)], 0., 20.), None);
+        assert_eq!(history.synchronize(&[(8., 12.)], 0.), None);
         assert!(!history.needs_loading(playlist, sequence, 8.));
         assert_eq!(history.first_position_to_reload(8.), None);
         assert!(history.contains(playlist, sequence));
 
         // A separate removal can still justify a retry.
-        assert_eq!(history.synchronize(&[(10., 12.)], 0., 20.), Some(8.));
+        assert_eq!(history.synchronize(&[(10., 12.)], 0.), Some(8.));
         assert!(history.needs_loading(playlist, sequence, 8.));
     }
 
@@ -806,8 +819,8 @@ mod tests {
         ] {
             let mut history = SegmentLoadingHistory::default();
             history.insert(playlist, sequence, 0., 4.);
-            history.synchronize(&initial, 0., 8.);
-            history.synchronize(&current, 0., 8.);
+            history.synchronize(&initial, 0.);
+            history.synchronize(&current, 0.);
             // The later loss alone is within tolerance.
             assert!(!history.needs_loading(playlist, sequence, 0.));
             history.reconsider();
@@ -816,7 +829,7 @@ mod tests {
 
             history.insert(playlist, sequence, 0., 4.);
             for _ in 0..3 {
-                assert_eq!(history.synchronize(&current, 0., 8.), None);
+                assert_eq!(history.synchronize(&current, 0.), None);
                 assert!(!history.needs_loading(playlist, sequence, 0.));
             }
         }
@@ -828,9 +841,9 @@ mod tests {
         let sequence = PlaylistSequenceInfo::new(1, 0);
         let mut history = SegmentLoadingHistory::default();
         history.insert(playlist, sequence, 8., 12.);
-        history.synchronize(&[(8., 11.8)], 0., 20.);
+        history.synchronize(&[(8., 11.8)], 0.);
         // A different segment remains buffered. This one has completely disappeared.
-        history.synchronize(&[(16., 20.)], 0., 20.);
+        history.synchronize(&[(16., 20.)], 0.);
         assert!(!history.needs_loading(playlist, sequence, 11.9));
         history.reconsider();
         assert!(history.needs_loading(playlist, sequence, 11.9));
