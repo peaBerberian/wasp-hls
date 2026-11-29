@@ -1183,7 +1183,7 @@ impl Dispatcher {
         } else if needed_now.is_some() {
             ExpectedMedia::Unknown
         } else {
-            // XXX TODO: When this start is inside a buffer hole but past/equal the buffer goal, it
+            // TODO: When this start is inside a buffer hole but past/equal the buffer goal, it
             // keeps the stall resolver waiting forever: the goal only moves with the playhead.
             selected
                 .needed_segments()
@@ -1669,7 +1669,7 @@ fn needed_before<'s, 'a>(
 /// Both scheduling and cancellation of pending requests use this, so a segment accepted by one
 /// is never rejected by the other. A segment starting exactly at `goal_end` adds nothing within
 /// the goal and is not loaded.
-// XXX TODO: With a buffer goal of 0, `goal_end` is the wanted position, so a segment starting
+// TODO: With a buffer goal of 0, `goal_end` is the wanted position, so a segment starting
 // exactly there (e.g. at 0 on startup) is never loaded. The segment containing the wanted
 // position should always be loadable, e.g. `start <= wanted || start < goal_end`.
 fn starts_before_goal_end(start: f64, goal_end: f64) -> bool {

@@ -827,7 +827,8 @@ impl SegmentCursor {
     /// position, unless it also starts at or after the given `maximum_position`.
     ///
     /// Returns `None` if no segment in `media_segments` respect those conditions.
-    pub(crate) fn get_next<'a>(
+    /// TODO: Remove
+    fn get_next<'a>(
         &mut self,
         media_segments: &'a [MediaSegmentInfo],
         maximum_position: f64,
