@@ -219,14 +219,8 @@ impl NextSegmentSelector {
     }
 
     /// Check reported buffer ranges for removed data. Times are in playlist seconds.
-    ///
-    /// `forget_after` limits the history's memory: supplied segments starting after it with no
-    /// reported data are removed from the history, and the cursor moves back to the earliest of
-    /// them. It should not be lower than where the caller still loads segments.
-    pub(crate) fn check_for_removed_data(&mut self, buffered: &[(f64, f64)], forget_after: f64) {
-        let reload_position =
-            self.validated_segments
-                .synchronize(buffered, self.base_pos, forget_after);
+    pub(crate) fn check_for_removed_data(&mut self, buffered: &[(f64, f64)]) {
+        let reload_position = self.validated_segments.synchronize(buffered, self.base_pos);
         if let Some(position) = reload_position {
             self.segment_cursor
                 .move_cursor(self.segment_cursor.current_cursor.min(position));
@@ -404,6 +398,15 @@ impl NextSegmentSelector {
             };
             segment
         };
+        let known_gap_start = if replacement_segment.is_some() {
+            None
+        } else {
+            self.known_gap_start(
+                segment_list.media(),
+                most_needed_segment,
+                selected_playlist_id,
+            )
+        };
         let associated_init = segment_list.init_for(most_needed_segment);
         let init_segment = if let Some(i) = associated_init {
             match self.init_status {
@@ -423,9 +426,45 @@ impl NextSegmentSelector {
                 variant_id: selected_candidate.variant_id,
                 media_segment: Some((most_needed_segment, associated_init.map(|init| init.id()))),
                 init_segment,
+                known_gap_start,
             }),
             playlist_to_refresh,
         }
+    }
+
+    /// Start of the known gap just before `segment`, in playlist seconds: a stretch where nothing
+    /// will be loaded. That is playlist time with no segment, for example after `EXT-X-GAP`
+    /// segments, and segments whose data is lost and won't be loaded again.
+    ///
+    /// Only looks back to the base position. `None` if there is no such stretch.
+    fn known_gap_start(
+        &self,
+        media_segments: &[MediaSegmentInfo],
+        segment: &MediaSegmentInfo,
+        playlist_id: MediaPlaylistPermanentId,
+    ) -> Option<f64> {
+        let index = media_segments
+            .iter()
+            .position(|s| std::ptr::eq(s, segment))?;
+        let mut gap_start = segment.start();
+        for previous in media_segments[..index].iter().rev() {
+            if previous.duration() <= 0. {
+                continue;
+            }
+            // Playlist time with no segment is part of the gap.
+            gap_start = gap_start.min(previous.end());
+            if gap_start <= self.base_pos
+                || !self.validated_segments.is_lost(
+                    playlist_id,
+                    previous.sequence_info(),
+                    self.base_pos,
+                )
+            {
+                break;
+            }
+            gap_start = previous.start();
+        }
+        (gap_start < segment.start()).then_some(gap_start)
     }
 
     /// Find the first replacement segment that can replace buffered media and has not been validated.
@@ -772,6 +811,9 @@ pub(crate) struct NeededSegmentInfo<'a> {
     ///
     /// `None` if no media segment is currently needed.
     media_segment: Option<(&'a MediaSegmentInfo, Option<f64>)>,
+    /// Start of the known gap just before the media segment, in playlist seconds: nothing will be
+    /// loaded between it and the segment's start. `None` if there is no such gap.
+    known_gap_start: Option<f64>,
 }
 
 impl<'a> NeededSegmentInfo<'a> {
@@ -789,6 +831,12 @@ impl<'a> NeededSegmentInfo<'a> {
     /// `None` if no initialization segment exists or the last validated one is still compatible.
     pub(crate) fn init_segment(&self) -> Option<&InitSegmentInfo> {
         self.init_segment
+    }
+
+    /// Start of the known gap just before the media segment, in playlist seconds: nothing will be
+    /// loaded between it and the segment's start. `None` if there is no such gap.
+    pub(crate) fn known_gap_start(&self) -> Option<f64> {
+        self.known_gap_start
     }
 }
 
@@ -926,7 +974,7 @@ mod tests {
         for segment in &list.media()[..4] {
             validate(&mut selector, segment, &context);
         }
-        selector.check_for_removed_data(&[(0., 8.), (10., 12.)], 30.);
+        selector.check_for_removed_data(&[(0., 8.), (10., 12.)]);
         // 8-12s failed, and the queued 12-16s append was cancelled. The
         // inventory keeps the failed append as dirty; old data remains at 10-12s.
         let mut inventory: Vec<_> = list.media()[..3]
@@ -939,7 +987,7 @@ mod tests {
             selector.invalidate_media(context.playlist_id(), segment.sequence_info());
         }
         selector.restart_from_position(0.);
-        selector.check_for_removed_data(&[(0., 8.), (10., 12.)], 30.);
+        selector.check_for_removed_data(&[(0., 8.), (10., 12.)]);
         for segment in &list.media()[2..4] {
             assert_eq!(
                 next_start(&mut selector, list, &context, &inventory),
@@ -951,7 +999,7 @@ mod tests {
             }
         }
         // A successful retry with the same partial result must not loop.
-        selector.check_for_removed_data(&[(0., 8.), (10., 16.)], 30.);
+        selector.check_for_removed_data(&[(0., 8.), (10., 16.)]);
         selector.restart_from_position(0.);
         assert_eq!(
             next_start(&mut selector, list, &context, &inventory),
@@ -975,7 +1023,7 @@ mod tests {
             for segment in &list.media()[..4] {
                 validate(&mut selector, segment, &context);
             }
-            selector.check_for_removed_data(&[(0., 16.)], 30.);
+            selector.check_for_removed_data(&[(0., 16.)]);
             selector.advance_position(17.);
             selector.restart_from_position(1.);
             assert_eq!(
@@ -983,14 +1031,14 @@ mod tests {
                 Some(16.)
             );
             validate(&mut selector, &list.media()[4], &context);
-            selector.check_for_removed_data(&[(0., 20.)], 31.);
+            selector.check_for_removed_data(&[(0., 20.)]);
             let retry_index = if lost_tail {
                 inventory.truncate(2);
-                selector.check_for_removed_data(&[(0., 8.), (16., 20.)], 31.);
+                selector.check_for_removed_data(&[(0., 8.), (16., 20.)]);
                 2
             } else {
                 inventory[1] = BufferedChunk::new_for_test(6., 8., context);
-                selector.check_for_removed_data(&[(0., 4.), (6., 20.)], 31.);
+                selector.check_for_removed_data(&[(0., 4.), (6., 20.)]);
                 1
             };
             let retry = &list.media()[retry_index];
@@ -1017,9 +1065,9 @@ mod tests {
         for segment in list.media() {
             validate(&mut selector, segment, &context);
         }
-        selector.check_for_removed_data(&[(0., 12.)], 30.);
+        selector.check_for_removed_data(&[(0., 12.)]);
         selector.advance_position(10.);
-        selector.check_for_removed_data(&[(2., 12.)], 40.);
+        selector.check_for_removed_data(&[(2., 12.)]);
 
         selector.restart_from_position(0.5);
         let inventory = [
@@ -1069,7 +1117,7 @@ mod tests {
         for segment in &list.media()[..4] {
             validate(&mut selector, segment, &context);
         }
-        selector.check_for_removed_data(&[(0., 16.)], 30.);
+        selector.check_for_removed_data(&[(0., 16.)]);
         assert_eq!(
             next_start(&mut selector, list, &context, &inventory),
             Some(16.)
@@ -1077,7 +1125,7 @@ mod tests {
 
         // The tail disappears while the 16-20s segment is being downloaded.
         inventory.truncate(2);
-        selector.check_for_removed_data(&[(0., 8.)], 30.);
+        selector.check_for_removed_data(&[(0., 8.)]);
         validate(&mut selector, &list.media()[4], &context);
         inventory.push(BufferedChunk::new_for_test(16., 20., context));
         for index in [2, 3] {
@@ -1089,44 +1137,6 @@ mod tests {
             validate(&mut selector, segment, &context);
         }
         assert_eq!(next_start(&mut selector, list, &context, &inventory), None);
-    }
-
-    #[test]
-    fn forgotten_future_entries_are_proposed_again() {
-        let TopLevelPlaylist::DirectMedia(playlist) = playlist_starting_at(0, 5) else {
-            panic!("expected media playlist");
-        };
-        let list = playlist.playlist().segment_list();
-        let context = SegmentQualityContext::new(1., test_playlist_id(1));
-        for previously_observed in [false, true] {
-            let mut selector = NextSegmentSelector::new(0.);
-            let mut inventory: Vec<_> = list
-                .media()
-                .iter()
-                .map(|segment| BufferedChunk::new_for_test(segment.start(), segment.end(), context))
-                .collect();
-            for segment in list.media() {
-                validate(&mut selector, segment, &context);
-            }
-            if previously_observed {
-                selector.check_for_removed_data(&[(0., 20.)], 8.);
-            }
-            assert_eq!(next_start(&mut selector, list, &context, &inventory), None);
-            assert_eq!(selector.segment_cursor.current_cursor, 20.);
-
-            inventory.truncate(3);
-            selector.check_for_removed_data(&[(0., 12.)], 8.);
-            assert!(!selector
-                .validated_segments
-                .contains(context.playlist_id(), list.media()[3].sequence_info()));
-            // Validating a later segment must not undo the rewind.
-            validate(&mut selector, &list.media()[4], &context);
-            inventory.push(BufferedChunk::new_for_test(16., 20., context));
-            assert_eq!(
-                next_start(&mut selector, list, &context, &inventory),
-                Some(12.)
-            );
-        }
     }
 
     #[test]
@@ -1149,10 +1159,10 @@ mod tests {
             next_start(&mut selector, list, &context, &inventory),
             Some(8.)
         );
-        selector.check_for_removed_data(&[(0., 8.)], 20.);
+        selector.check_for_removed_data(&[(0., 8.)]);
 
         inventory[0] = BufferedChunk::new_for_test(4., 8., lower);
-        selector.check_for_removed_data(&[(0., 8.)], 20.);
+        selector.check_for_removed_data(&[(0., 8.)]);
         assert_eq!(
             next_start(&mut selector, list, &context, &inventory),
             Some(4.)
@@ -1231,7 +1241,7 @@ mod tests {
         );
         validate(&mut selector, &list.media()[1], &context);
         inventory.push(BufferedChunk::new_for_test(4., 8., context));
-        selector.check_for_removed_data(&[(0., 8.)], 20.);
+        selector.check_for_removed_data(&[(0., 8.)]);
         assert!(selector
             .most_needed_segment(ended(), ended(), &inventory)
             .loading_complete());
@@ -1254,7 +1264,7 @@ mod tests {
             .loading_complete());
 
         inventory.pop();
-        selector.check_for_removed_data(&[(0., 4.)], 20.);
+        selector.check_for_removed_data(&[(0., 4.)]);
         let evicted = selector.most_needed_segment(ended(), ended(), &inventory);
         assert!(!evicted.loading_complete());
         assert_eq!(
@@ -1360,9 +1370,9 @@ mod tests {
             candidate(list, &context),
             &inventory,
         );
-        selector.check_for_removed_data(&[(0., 12.)], 20.);
+        selector.check_for_removed_data(&[(0., 12.)]);
         inventory.remove(1);
-        selector.check_for_removed_data(&[(0., 4.), (8., 12.)], 20.);
+        selector.check_for_removed_data(&[(0., 4.), (8., 12.)]);
         let selected = selector.most_needed_segment(
             candidate(list, &context),
             candidate(list, &context),
@@ -1436,12 +1446,12 @@ mod tests {
         }
         // The inventory lost its entries before append completion. History must
         // still stop duplicate loads, then notice data appearing and disappearing.
-        selector.check_for_removed_data(&[], 30.);
+        selector.check_for_removed_data(&[]);
         let selected = selector.most_needed_segment(ended(), ended(), &[]);
         assert!(selected.loading_complete());
         assert!(selected.needed_segments().is_none());
-        selector.check_for_removed_data(&[(0., 12.)], 30.);
-        selector.check_for_removed_data(&[(0., 4.), (8., 12.)], 30.);
+        selector.check_for_removed_data(&[(0., 12.)]);
+        selector.check_for_removed_data(&[(0., 4.), (8., 12.)]);
         let selected = selector.most_needed_segment(ended(), ended(), &[]);
         assert!(!selected.loading_complete());
         assert_eq!(
@@ -1457,14 +1467,14 @@ mod tests {
         validate(&mut selector, &list.media()[1], &context);
         // The retry does not restore the missing data: do not request it in a loop.
         for _ in 0..3 {
-            selector.check_for_removed_data(&[(0., 4.), (8., 12.)], 30.);
+            selector.check_for_removed_data(&[(0., 4.), (8., 12.)]);
             let selected = selector.most_needed_segment(ended(), ended(), &[]);
             assert!(selected.loading_complete());
             assert!(selected.needed_segments().is_none());
         }
         // If data really returns, a separate later removal can be recovered again.
-        selector.check_for_removed_data(&[(0., 12.)], 30.);
-        selector.check_for_removed_data(&[(0., 4.), (8., 12.)], 30.);
+        selector.check_for_removed_data(&[(0., 12.)]);
+        selector.check_for_removed_data(&[(0., 4.), (8., 12.)]);
         let selected = selector.most_needed_segment(ended(), ended(), &[]);
         assert!(!selected.loading_complete());
         assert_eq!(
@@ -1717,7 +1727,7 @@ mod tests {
         assert_eq!(stale.playlist_to_refresh(), test_playlist_id(4));
 
         // The lower-quality data still covers all replacement attempts.
-        selector.check_for_removed_data(&[(0., 24.)], 40.);
+        selector.check_for_removed_data(&[(0., 24.)]);
         selector.restart_from_position(0.);
         let retry = selector.most_needed_segment(
             candidate(list, &addition_candidate),

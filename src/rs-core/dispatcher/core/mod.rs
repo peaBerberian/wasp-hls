@@ -540,13 +540,11 @@ impl Dispatcher {
             .media_element_ref
             .synchronize_with(observation)
             .collect();
-        // TODO: Use a separate memory setting, never lower than the buffer goal's end.
-        let forget_after = self.buffer_goal_end();
         for (media_type, buffered) in reported {
             if let Some(buffered) = buffered {
                 self.segment_selectors
                     .get_mut(media_type)
-                    .check_for_removed_data(&buffered, forget_after);
+                    .check_for_removed_data(&buffered);
             }
         }
         match reason {
@@ -1004,12 +1002,25 @@ impl Dispatcher {
         // TODO: requester method like `retain_requests` or something taking a callback instead?
         let wanted_position = self.media_element_ref.wanted_position();
         let goal_end = self.buffer_goal_end();
+        let known_gap_start = self
+            .segment_request_contexts
+            .find(|context| {
+                matches!(context, PendingSegmentRequest::Media { media_type: request_type, .. }
+                    if *request_type == media_type)
+            })
+            .and_then(|context| match context {
+                PendingSegmentRequest::Media {
+                    known_gap_start, ..
+                } => *known_gap_start,
+                _ => None,
+            });
         if self
             .requester
             .pending_segment_time_info(media_type)
             .is_some_and(|time_info| {
+                let start = goal_start(time_info.start(), known_gap_start, wanted_position);
                 time_info.end() <= wanted_position - SEGMENT_SELECTION_MARGIN
-                    || !starts_before_goal_end(time_info.start(), goal_end)
+                    || !starts_before_goal_end(start, goal_end)
             })
         {
             self.abort_segment_requests_with_type(media_type);
@@ -1047,7 +1058,7 @@ impl Dispatcher {
                 replacement_candidate,
                 self.media_element_ref.inventory(media_type),
             );
-        let Some(needed) = needed_before(&selected, goal_end) else {
+        let Some(needed) = needed_before(&selected, wanted_position, goal_end) else {
             let refresh_id = selected.playlist_to_refresh();
             let waiting_for_playlist = pl_store.media_playlist(&refresh_id).is_none();
             self.follow_media_playlist(media_type, refresh_id);
@@ -1166,6 +1177,7 @@ impl Dispatcher {
         let addition_variant_id = addition_candidate.variant_id;
         let addition_context = addition_candidate.context;
         let replacement_context = replacement_candidate.context;
+        let wanted_position = self.media_element_ref.wanted_position();
         let goal_end = self.buffer_goal_end();
         let selected = self
             .segment_selectors
@@ -1176,15 +1188,13 @@ impl Dispatcher {
                 self.media_element_ref.inventory(media_type),
             );
         let refresh_id = selected.playlist_to_refresh();
-        let needed_now = needed_before(&selected, goal_end);
+        let needed_now = needed_before(&selected, wanted_position, goal_end);
         // Stays `Unknown` while a segment is needed now, until a request for it is made below.
         let expected = if selected.loading_complete() {
             ExpectedMedia::Nothing
         } else if needed_now.is_some() {
             ExpectedMedia::Unknown
         } else {
-            // TODO: When this start is inside a buffer hole but past/equal the buffer goal, it
-            // keeps the stall resolver waiting forever: the goal only moves with the playhead.
             selected
                 .needed_segments()
                 .and_then(|needed| needed.media_segment())
@@ -1207,10 +1217,10 @@ impl Dispatcher {
                         .map(|(media, init_segment_id)| (media.clone(), init_segment_id)),
                 )
             };
-            (needed.variant_id(), init, media)
+            (needed.variant_id(), init, media, needed.known_gap_start())
         });
         self.follow_media_playlist(media_type, refresh_id);
-        let Some((variant_id, init, media)) = needed else {
+        let Some((variant_id, init, media, known_gap_start)) = needed else {
             self.ready_probe_segments.clear_media_type(media_type);
             return;
         };
@@ -1296,6 +1306,7 @@ impl Dispatcher {
                     init_segment_id,
                     quality_context,
                     sequence_info: media.sequence_info(),
+                    known_gap_start,
                 });
             self.requester
                 .request_media_segment(media_type, &media, req_id);
@@ -1649,16 +1660,27 @@ fn sync_media_source_duration(pl_store: &PlaylistStore, media_element: &MediaEle
     }
 }
 
-/// Return the selected segments only if they start before `goal_end`, in playlist seconds.
+/// Return the selected segments only if they start before `goal_end` for the buffer goal (see
+/// `goal_start`), in playlist seconds.
 fn needed_before<'s, 'a>(
     selected: &'s MostNeededSegmentInfo<'a>,
+    wanted_position: f64,
     goal_end: f64,
 ) -> Option<&'s NeededSegmentInfo<'a>> {
     selected.needed_segments().filter(|needed| {
-        needed
-            .media_segment()
-            .is_some_and(|(media, _)| starts_before_goal_end(media.start(), goal_end))
+        needed.media_segment().is_some_and(|(media, _)| {
+            let start = goal_start(media.start(), needed.known_gap_start(), wanted_position);
+            starts_before_goal_end(start, goal_end)
+        })
     })
+}
+
+/// Where a segment starting at `start` starts for the buffer goal, in playlist seconds.
+///
+/// Nothing will be loaded in a known gap just before it, so the gap is not buffer to build: the
+/// segment counts as starting where the gap starts, or at the wanted position if it started before.
+fn goal_start(start: f64, known_gap_start: Option<f64>, wanted_position: f64) -> f64 {
+    known_gap_start.map_or(start, |gap_start| gap_start.max(wanted_position).min(start))
 }
 
 /// Whether a segment starting at `start` should be loaded under a buffer goal ending at
@@ -2056,6 +2078,7 @@ video.m3u8
                     init_segment_id: None,
                     quality_context,
                     sequence_info: old_audio.sequence_info(),
+                    known_gap_start: None,
                 },
             );
             dispatcher
@@ -2583,6 +2606,7 @@ video.m3u8
                 .variant_segment_quality_context(ids[1], MediaType::Video)
                 .unwrap(),
             sequence_info: PlaylistSequenceInfo::new(100, 0),
+            known_gap_start: None,
         };
         assert!(!crate::dispatcher::utils::is_stale_segment_request_context(
             Some(pl_store),
