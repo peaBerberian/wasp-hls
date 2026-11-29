@@ -919,6 +919,8 @@ impl SegmentInventory {
     // TODO: Describe every remaining part of a chunk when reported ranges contain a hole, instead
     // of choosing one range below. Keep synchronization about current coverage; deciding whether
     // missing data warrants a reload belongs to SegmentLoadingHistory.
+    // TODO: Wait for more than one observation before shrinking or removing a chunk, or let
+    // chunks grow back? Buffered ranges may take a while to show pushed media.
     pub(super) fn synchronize(&mut self, buffered: &JsTimeRanges, media_offset: f64) {
         let mut segment_idx = 0;
         if segment_idx >= self.inventory.len() {

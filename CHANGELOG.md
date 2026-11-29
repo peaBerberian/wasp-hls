@@ -11,6 +11,7 @@
 - Don't jump over buffer holes while pending appends could still fill them
 - Don't get stuck on buffer holes after all segments have been loaded
 - Don't keep downloading the same segment if appending it leaves the same hole in the buffer
+- `bufferGoal` now counts only buffered media, fixing playback that could stay stuck on a buffer hole longer than the buffer goal
 - `segmentMaxRetry`, `multiVariantPlaylistMaxRetry` and `mediaPlaylistMaxRetry`: values above 2147483647, such as `Infinity`, now mean 2147483647 retries. Before, they could lead to no retry, infinite retries or an arbitrary retry count
 
 ### Other
@@ -19,6 +20,7 @@
 - Don't skip playable data before a buffer hole while rebuffering
 - When seeking, retry segments who have sensible partial data is missing from the buffer
 - Don't repeatedly jump over the same buffer hole while the previous seek is still pending
+- After a `QuotaExceededError`, lower the buffer goal used internally and keep less data ahead
 
 ## v0.6.0 (2026-10-20)
 
