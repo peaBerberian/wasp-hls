@@ -1183,8 +1183,11 @@ impl Dispatcher {
         } else if needed_now.is_some() {
             ExpectedMedia::Unknown
         } else {
-            // XXX TODO: When this start is inside a buffer hole but past/equal the buffer goal, it
-            // keeps the stall resolver waiting forever: the goal only moves with the playhead.
+            // When this start is inside a buffer hole, playback may jump to it, so loading can
+            // continue from there.
+            // TODO: Measure the buffer goal in buffered seconds instead, like hls.js? This
+            // segment would then be loaded while playback waits, instead of playback jumping
+            // to its start.
             selected
                 .needed_segments()
                 .and_then(|needed| needed.media_segment())
@@ -1667,7 +1670,7 @@ fn needed_before<'s, 'a>(
 /// Both scheduling and cancellation of pending requests use this, so a segment accepted by one
 /// is never rejected by the other. A segment starting exactly at `goal_end` adds nothing within
 /// the goal and is not loaded.
-// XXX TODO: With a buffer goal of 0, `goal_end` is the wanted position, so a segment starting
+// TODO: With a buffer goal of 0, `goal_end` is the wanted position, so a segment starting
 // exactly there (e.g. at 0 on startup) is never loaded. The segment containing the wanted
 // position should always be loadable, e.g. `start <= wanted || start < goal_end`.
 fn starts_before_goal_end(start: f64, goal_end: f64) -> bool {

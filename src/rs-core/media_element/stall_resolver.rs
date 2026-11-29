@@ -1,4 +1,4 @@
-use super::MediaElementReference;
+use super::{ExpectedMedia, MediaElementReference};
 use crate::{
     bindings::{jsStartRebuffering, jsStopRebuffering, MediaType},
     utils::{logger::*, time_ranges::find_next_gap},
@@ -88,13 +88,26 @@ pub(super) fn resolve(media: &mut MediaElementReference) {
     let buffer_hole = common
         .as_ref()
         .and_then(|ranges| find_next_gap(ranges, position));
-    let can_skip_hole = buffer_hole.is_some_and(|(_, next_start)| {
-        [MediaType::Audio, MediaType::Video]
-            .into_iter()
-            .filter_map(|media_type| media.expected_media(media_type))
-            .all(|expected| expected.adds_nothing_before(next_start))
-            && !media.has_pending_append_before(next_start)
+    let expected = [MediaType::Audio, MediaType::Video]
+        .into_iter()
+        .filter_map(|media_type| media.expected_media(media_type))
+        .reduce(ExpectedMedia::earliest);
+    // Where to go over the hole, if playback may jump it. Prefer the next buffered data. Else,
+    // if loading adds nothing before a position inside the hole, go there: loading may only
+    // continue once playback gets closer to it, e.g. because of the buffer goal.
+    // TODO: While a request is pending, `From` is that request's start, even if loading will
+    // reload removed data before it afterwards. Playback may then jump over that data. Only
+    // jump inside the hole when no request is pending? Rare: data must be removed ahead of
+    // playback.
+    let jump_target = buffer_hole.and_then(|(end, next_start)| {
+        let target = match expected {
+            Some(expected) if expected.adds_nothing_before(next_start) => next_start,
+            Some(ExpectedMedia::From(start)) if start > end => start,
+            _ => return None,
+        };
+        (!media.has_pending_append_before(target)).then_some(target)
     });
+    let can_skip_hole = jump_target.is_some();
 
     // readyState may stay at 2 while the last buffered frames are playing.
     let can_play_to_end = observation.ended()
@@ -113,15 +126,16 @@ pub(super) fn resolve(media: &mut MediaElementReference) {
     };
 
     media.stall_resolver.set_rebuffering(should_rebuffer);
-    if let Some((end, next_start)) = buffer_hole {
-        if can_skip_hole && should_rebuffer && end - position <= GAP_JUMP_DISTANCE {
+    if let (Some((end, next_start)), Some(target)) = (buffer_hole, jump_target) {
+        if should_rebuffer && end - position <= GAP_JUMP_DISTANCE {
             log_warn!(
-                "Stall: Jumping over a browser buffer hole (p:{}, e:{}, n:{})",
+                "Stall: Jumping over a browser buffer hole (p:{}, e:{}, n:{}, t:{})",
                 position,
                 end,
-                next_start
+                next_start,
+                target
             );
-            media.seek(next_start + 0.01);
+            media.seek(target + 0.01);
         }
     }
 }
