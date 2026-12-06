@@ -94,7 +94,7 @@ export class Logger extends EventEmitter<LoggerEvents> {
    * @returns {boolean}
    */
   public hasLevel(logLevel: LoggerLevel): boolean {
-    return logLevel >= this._currentLevel;
+    return logLevel <= this._currentLevel;
   }
 }
 
