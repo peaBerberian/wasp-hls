@@ -16,14 +16,14 @@ import {
 
 /**
  * `roots` are directories watched with all their subdirectories, and their
- * events go through `filter`.
+ * events go through `filter`, which accepts every path when omitted.
  * `files` are exact paths, watched through their parent directory only, and
  * their events always trigger `onChange`.
  * All paths are relative to the repository root.
  * @typedef {{
- *   roots: string[];
+ *   roots?: string[];
  *   files?: string[];
- *   filter: (path: string) => boolean;
+ *   filter?: (path: string) => boolean;
  *   onChange: () => void;
  * }} TreeWatchConfig
  */
@@ -101,12 +101,12 @@ export async function watchDemo(root, { release }) {
       onChange: () => enqueue("worker", () => buildWorker(root, { release })),
     },
     {
-      roots: ["demo", "src/ts-main", "src/ts-worker"],
-      files: ["src/tsconfig.base.json"],
-      filter: (path) =>
-        path === "demo/tsconfig.json" ||
-        path === "src/ts-main/tsconfig.json" ||
-        path === "src/ts-worker/tsconfig.json",
+      files: [
+        "demo/tsconfig.json",
+        "src/ts-main/tsconfig.json",
+        "src/ts-worker/tsconfig.json",
+        "src/tsconfig.base.json",
+      ],
       onChange: () =>
         enqueue("demo, worker, and main-thread config consumers", async () => {
           await buildWorker(root, { release });
@@ -184,7 +184,10 @@ function createTreeWatcher(root, configs) {
         }
         const relativePath = relativeFromRoot(root, join(dir, filename));
         for (const config of configs) {
-          if (config.roots.includes(watchRoot) && config.filter(relativePath)) {
+          if (
+            (config.roots ?? []).includes(watchRoot) &&
+            (config.filter?.(relativePath) ?? true)
+          ) {
             scheduleTrigger(config, relativePath);
           }
         }
@@ -227,7 +230,7 @@ function createTreeWatcher(root, configs) {
   };
 
   for (const config of configs) {
-    for (const watchRoot of config.roots) {
+    for (const watchRoot of config.roots ?? []) {
       refreshRoot(watchRoot);
     }
   }
