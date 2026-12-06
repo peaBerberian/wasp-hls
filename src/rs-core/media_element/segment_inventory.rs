@@ -953,7 +953,7 @@ impl SegmentInventory {
                 while range_start >= curr_seg.last_buffered_end || !curr_seg.validated {
                     if curr_seg.validated {
                         log_info!(
-                            "SI: {} segment has been completely GCed (s:{}, e:{}, rs:{})",
+                            "SI: {} segment eviction (s:{}, e:{}, rs:{})",
                             self.media_type,
                             curr_seg.start,
                             curr_seg.end,
@@ -976,8 +976,7 @@ impl SegmentInventory {
                 // Here at last, we're sure to be the first chronological validated segment in that
                 // range
                 if range_start > curr_seg.last_buffered_start {
-                    // The range starts after the expected first segment of that range, it has been
-                    // GCed at least partially
+                    // The range starts after the expected start of its first segment.
 
                     if range_end < curr_seg.last_buffered_end {
                         // The range also ends inside buffer allocated for `curr_seg`
@@ -999,7 +998,7 @@ impl SegmentInventory {
                     // Check unnecessary normally but let's repeat it to better indicate intent
                     if curr_seg.validated {
                         log_info!(
-                            "SI: {} segment has been partially GCed at the start (pbs:{}, nbs:{})",
+                            "SI: {} partial eviction at start ({} -> {})",
                             self.media_type,
                             curr_seg.last_buffered_start,
                             range_start,
@@ -1038,7 +1037,7 @@ impl SegmentInventory {
                     // Check unnecessary normally but let's repeat it to better indicate intent
                     if curr_seg.validated {
                         log_info!(
-                            "SI: {} segment has been partially GCed at the end (pbe:{}, nbe:{})",
+                            "SI: {} partial eviction at end ({} -> {})",
                             self.media_type,
                             curr_seg.last_buffered_end,
                             range_end,

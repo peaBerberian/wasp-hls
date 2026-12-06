@@ -1020,19 +1020,11 @@ export function appendBuffer(
         segment = transmuxedData.data;
         if (transmuxedData.timingInfo !== undefined) {
           if (logger.hasLevel(LoggerLevel.Debug)) {
-            const startString = (
-              transmuxedData.timingInfo.start /
-              transmuxedData.timingInfo.timescale
-            ).toFixed(3);
-            const endString = (
-              transmuxedData.timingInfo.end /
-              transmuxedData.timingInfo.timescale
-            ).toFixed(3);
-            const hint = (
-              dtsHint / segmentHints.baseDecodeTimeStartTimescale
-            ).toFixed(3);
+            const { start, end, timescale } = transmuxedData.timingInfo;
             logger.debug(
-              `Worker: transmuxed segment with start=${startString} end=${endString} hinted=${hint}`,
+              `Worker: transmuxed sb=${sourceBufferId}` +
+                ` dts=[${start / timescale},${end / timescale}]` +
+                ` hint=${dtsHint / segmentHints.baseDecodeTimeStartTimescale}`,
             );
           }
           segmentPreciseTiming = {

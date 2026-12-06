@@ -379,7 +379,7 @@ impl NextSegmentSelector {
             self.segment_cursor.move_cursor(start_pos);
         }
 
-        // Detect for GCed data
+        // Reconsider segments after eviction.
         if replacement_segment.is_none() {
             if let Some(position) = self
                 .validated_segments
@@ -541,7 +541,7 @@ impl NextSegmentSelector {
             let buffered_end = segment.last_buffered_end();
             if buffered_start >= buffered_end || buffered_start - prev_end > MISSING_DATA_TOLERANCE
             {
-                log_debug!("Selector: Segment GCed starting from {}", prev_end);
+                log_debug!("Selector: Eviction at {}", prev_end);
                 return prev_end;
             }
             if segment.playlist_end() - buffered_end > MISSING_DATA_TOLERANCE {

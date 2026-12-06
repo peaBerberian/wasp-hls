@@ -970,13 +970,15 @@ impl Dispatcher {
         {
             return;
         }
+        let seek_target = next_range_start + 0.01;
         log_warn!(
-            "Core: Jumping over a browser buffer hole (p:{}, e:{}, n:{})",
+            "Core: Jumping over a browser buffer hole (p:{}, e:{}, n:{}, to:{})",
             wanted_pos,
             playable_until,
-            next_range_start
+            next_range_start,
+            seek_target,
         );
-        self.media_element_ref.seek(next_range_start + 0.01);
+        self.media_element_ref.seek(seek_target);
     }
 
     /// Actions to perform once a seek has been performed on the media element.
