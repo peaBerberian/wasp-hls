@@ -71,6 +71,7 @@ export default function MessageReceiver() {
             InitializationErrorCode.AlreadyInitializedError,
           );
         }
+        logger.setTimeBase(data.value.logTimeBase);
         logger.setLevel(data.value.logLevel);
         wasInitializedCalled = true;
         const { wasmUrl, hasMseInWorker, initialBandwidth } = data.value;

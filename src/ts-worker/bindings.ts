@@ -436,19 +436,18 @@ export function getResourceData(
  * @param {string} logStr
  */
 export function log(logLevel: LogLevel, logStr: string) {
-  const now = monotonicNow().toFixed(2);
   switch (logLevel) {
     case LogLevel.Error:
-      logger.error(now, logStr);
+      logger.error(logStr);
       break;
     case LogLevel.Warn:
-      logger.warn(now, logStr);
+      logger.warn(logStr);
       break;
     case LogLevel.Info:
-      logger.info(now, logStr);
+      logger.info(logStr);
       break;
     case LogLevel.Debug:
-      logger.debug(now, logStr);
+      logger.debug(logStr);
       break;
   }
 }

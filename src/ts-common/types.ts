@@ -989,6 +989,12 @@ export interface InitializationMainMessage {
     /** The initial logger level to set. */
     logLevel: LoggerLevel;
 
+    /**
+     * Time base of the main thread's logger, so the worker's log timestamps
+     * can be compared to the main thread's ones.
+     */
+    logTimeBase: number;
+
     /** Initial configuration for the player. */
     initialConfig: WaspHlsPlayerConfig;
 

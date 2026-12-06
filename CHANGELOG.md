@@ -18,6 +18,7 @@
 
 - When a pushed segments leads to partial data in the buffer due to a `QuotaExceededError`, re-push that segment to prevent a hole in the buffer
 - Report fMP4 initialization segments whose box sizes are smaller than their header as a `WaspSegmentParsingError` before pushing them, instead of a `WaspSourceBufferError`
+- Prefix all logs with a timestamp in milliseconds since page load, comparable between the main thread and the worker
 
 ## v0.6.0 (2026-10-20)
 

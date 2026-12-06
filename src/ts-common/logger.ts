@@ -34,6 +34,22 @@ interface LoggerEvents {
 }
 
 /**
+ * `true` if the current environment has a `performance.timeOrigin` and a
+ * `performance.now()`.
+ *
+ * Each thread's `performance.now()` counts from that thread's own start, so
+ * we add `performance.timeOrigin` to get a time the main thread and its
+ * workers can compare.
+ * When they are not available, we fall back to `Date.now()`, which is shared
+ * too but may jump if the system clock changes.
+ */
+const hasTimeOrigin =
+  typeof performance === "object" &&
+  performance !== null &&
+  typeof performance.now === "function" &&
+  typeof performance.timeOrigin === "number";
+
+/**
  * Logger implementation.
  * @class Logger
  */
@@ -43,6 +59,7 @@ export class Logger extends EventEmitter<LoggerEvents> {
   public info: ConsoleFunction;
   public debug: ConsoleFunction;
   private _currentLevel: LoggerLevel;
+  private _timeBase: number;
 
   /**
    * Create a whole new `Logger`, independent of other `Logger`.
@@ -54,6 +71,8 @@ export class Logger extends EventEmitter<LoggerEvents> {
     this.info = noop;
     this.debug = noop;
     this._currentLevel = DEFAULT_LOG_LEVEL;
+    // On the main thread, this makes log timestamps match `performance.now()`
+    this._timeBase = hasTimeOrigin ? performance.timeOrigin : Date.now();
   }
 
   /**
@@ -67,16 +86,42 @@ export class Logger extends EventEmitter<LoggerEvents> {
 
     /* eslint-disable no-console */
     this.error =
-      actualLevel >= LoggerLevel.Error ? console.error.bind(console) : noop;
+      actualLevel >= LoggerLevel.Error
+        ? (...args) => console.error(this._formatNow(), ...args)
+        : noop;
     this.warn =
-      actualLevel >= LoggerLevel.Warning ? console.warn.bind(console) : noop;
+      actualLevel >= LoggerLevel.Warning
+        ? (...args) => console.warn(this._formatNow(), ...args)
+        : noop;
     this.info =
-      actualLevel >= LoggerLevel.Info ? console.info.bind(console) : noop;
+      actualLevel >= LoggerLevel.Info
+        ? (...args) => console.info(this._formatNow(), ...args)
+        : noop;
     this.debug =
-      actualLevel >= LoggerLevel.Debug ? console.debug.bind(console) : noop;
+      actualLevel >= LoggerLevel.Debug
+        ? (...args) => console.debug(this._formatNow(), ...args)
+        : noop;
     /* eslint-enable no-console */
 
     this.trigger("onLogLevelChange", actualLevel);
+  }
+
+  /**
+   * Returns the time base log timestamps are relative to, in milliseconds on
+   * the clock shared by the main thread and its workers.
+   * @returns {number}
+   */
+  public getTimeBase(): number {
+    return this._timeBase;
+  }
+
+  /**
+   * Update the time base log timestamps are relative to.
+   * A worker should call it with the main thread's `getTimeBase()` result.
+   * @param {number} timeBase
+   */
+  public setTimeBase(timeBase: number): void {
+    this._timeBase = timeBase;
   }
 
   /**
@@ -95,6 +140,17 @@ export class Logger extends EventEmitter<LoggerEvents> {
    */
   public hasLevel(logLevel: LoggerLevel): boolean {
     return logLevel <= this._currentLevel;
+  }
+
+  /**
+   * Returns the current log timestamp, as a string.
+   * @returns {string}
+   */
+  private _formatNow(): string {
+    const now = hasTimeOrigin
+      ? performance.timeOrigin + performance.now()
+      : Date.now();
+    return (now - this._timeBase).toFixed(2);
   }
 }
 

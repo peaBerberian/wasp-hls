@@ -1142,6 +1142,7 @@ export default class WaspHlsPlayer extends EventEmitter<WaspHlsPlayerEvents> {
         wasmUrl: potentiallyRelativeUrlToAbsoluteUrl(opts.wasmUrl),
         initialBandwidth: opts.initialBandwidth ?? 0,
         logLevel: logger.getLevel(),
+        logTimeBase: logger.getTimeBase(),
         initialConfig: this.__config__,
       },
     });
