@@ -11,6 +11,8 @@
 - Report a `WaspSegmentParsingError` instead of leaving the player in a broken state when inspecting a segment throws (e.g. a malformed MPEG-TS segment)
 - Fail with a `WaspSegmentParsingError` on fMP4 initialization segments without usable track information, instead of reusing the one from the previous initialization segment
 - Calling `load`, `stop` or `dispose` when a `playerStateChange` event announces `"Loading"` no longer loads the previous content in the background (`load`, `stop`) or throws (`dispose`)
+- Don't freeze or lose audio on raw AAC segments with ADTS frames of 2048 bytes or more
+- Don't freeze on ADTS frames announcing no payload
 
 ### Other
 

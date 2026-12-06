@@ -62,7 +62,7 @@ function isLikelyAacData(data: Uint8Array): boolean {
 function parseAdtsSize(header: Uint8Array, byteIndex: number): number {
   const lowThree = (header[byteIndex + 5] & 0xe0) >> 5;
   const middle = header[byteIndex + 4] << 3;
-  const highTwo = header[byteIndex + 3] & (0x3 << 11);
+  const highTwo = (header[byteIndex + 3] & 0x3) << 11;
   return highTwo | middle | lowThree;
 }
 

@@ -124,6 +124,16 @@ export default class AdtsPacketParser {
         (buffer[i + 4] << 3) |
         ((buffer[i + 5] & 0xe0) >> 5);
 
+      // Stop parsing if no payload is announced, like hls.js does. Going on
+      // would never progress if the length is 0.
+      if (frameLength <= 7 + protectionSkipBytes) {
+        logger.warn(
+          `Transmux: invalid ADTS frame length ${frameLength} ` +
+            `in frame ${frameNum}, ignoring following audio data`,
+        );
+        break;
+      }
+
       const sampleCount = ((buffer[i + 6] & 0x03) + 1) * 1024;
       const adtsFrameDuration =
         (sampleCount * ONE_SECOND_IN_TS) /
