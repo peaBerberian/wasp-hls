@@ -60,10 +60,14 @@ export async function watchDemo(root, { release }) {
 
   const watchTree = createTreeWatcher(root, [
     {
-      roots: ["src/rs-core", "scripts", "."],
+      roots: ["src/rs-core", "src/wasm/abi", "scripts", "."],
       filter: (path) =>
         (path.includes("src/rs-core/") &&
-          !path.endsWith("src/rs-core/bindings/abi_types.rs")) ||
+          !path.endsWith("src/rs-core/bindings/abi_types.rs") &&
+          !path.endsWith("src/rs-core/bindings/js_functions/raw_wasm.rs") &&
+          !path.endsWith("src/rs-core/bindings/js_functions/raw_host.rs")) ||
+        path === "src/wasm/abi/wasm-functions.jsonc" ||
+        path === "src/wasm/abi/wasm-enums.json" ||
         path === "Cargo.toml" ||
         path === "Cargo.lock" ||
         path.endsWith("scripts/generate_wasm_abi_enums.mjs") ||
@@ -79,6 +83,7 @@ export async function watchDemo(root, { release }) {
     {
       roots: ["src/ts-worker", "src/ts-transmux", "src/ts-common", "src/wasm"],
       filter: (path) =>
+        !path.startsWith("src/wasm/abi/") &&
         path !== "src/wasm/wasp_hls_bg.wasm" &&
         path !== "src/ts-common/generatedWasmEnums.ts" &&
         path !== "src/wasm/js/generatedTypes.ts",
