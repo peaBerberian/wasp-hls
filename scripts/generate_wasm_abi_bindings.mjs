@@ -5,10 +5,11 @@
  * `src/wasm/abi/wasm-functions.jsonc`.
  */
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import prettier from "prettier";
+import { writeFileIfChanged } from "./utils/fs.mjs";
 import readWasmAbiFunctionsManifest from "./utils/parse_wasm-functions_file.mjs";
 
 /** @typedef {import("./utils/parse_wasm-functions_file.mjs").AbiArg} AbiArg */
@@ -60,9 +61,9 @@ await mkdir(path.dirname(rawWasmOutputPath), { recursive: true });
 await mkdir(path.dirname(rawHostOutputPath), { recursive: true });
 await mkdir(path.dirname(tsOutputPath), { recursive: true });
 
-await writeFile(rawWasmOutputPath, renderRustExterns(imports));
-await writeFile(rawHostOutputPath, renderRustHostStubs(imports));
-await writeFile(
+await writeFileIfChanged(rawWasmOutputPath, renderRustExterns(imports));
+await writeFileIfChanged(rawHostOutputPath, renderRustHostStubs(imports));
+await writeFileIfChanged(
   tsOutputPath,
   await prettier.format(renderTsInterfaces(imports, exports), {
     filepath: tsOutputPath,

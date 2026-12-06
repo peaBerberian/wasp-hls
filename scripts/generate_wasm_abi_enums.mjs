@@ -5,10 +5,11 @@
  * `src/wasm/abi/wasm-enums.json`.
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import prettier from "prettier";
+import { writeFileIfChanged } from "./utils/fs.mjs";
 
 /**
  * @typedef {{ value: number; doc?: string[] }} EnumMemberSpec
@@ -164,8 +165,8 @@ function renderTs() {
 
 await mkdir(path.dirname(rustOutputPath), { recursive: true });
 await mkdir(path.dirname(tsOutputPath), { recursive: true });
-await writeFile(rustOutputPath, renderRust());
-await writeFile(
+await writeFileIfChanged(rustOutputPath, renderRust());
+await writeFileIfChanged(
   tsOutputPath,
   await prettier.format(renderTs(), { filepath: tsOutputPath }),
 );

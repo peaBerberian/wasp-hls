@@ -1,5 +1,5 @@
 /**
- * Filesystem helpers shared by build and watch scripts.
+ * Filesystem helpers shared by build, watch and generation scripts.
  */
 
 import {
@@ -10,7 +10,30 @@ import {
   rmSync,
   statSync,
 } from "fs";
+import { readFile, writeFile } from "fs/promises";
 import { dirname, join } from "path";
+
+/**
+ * Write `content` to `path` only if the file is missing or differs.
+ *
+ * Rewriting identical content would still update the file's modification
+ * time, which makes cargo recompile and file watchers fire.
+ * @param {string} path
+ * @param {string} content
+ */
+export async function writeFileIfChanged(path, content) {
+  let current;
+  try {
+    current = await readFile(path, "utf8");
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error)?.code !== "ENOENT") {
+      throw error;
+    }
+  }
+  if (current !== content) {
+    await writeFile(path, content);
+  }
+}
 
 /**
  * @param {string} source
