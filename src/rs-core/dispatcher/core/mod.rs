@@ -458,11 +458,9 @@ impl Dispatcher {
                 }
                 if code == PushedSegmentErrorCode::BufferFull {
                     let wanted_pos = self.media_element_ref.wanted_position();
-                    let min_pos = if wanted_pos < 10. {
-                        0.
-                    } else {
-                        wanted_pos - 10.
-                    };
+                    // Playlist time can be negative: data whose media time is below the
+                    // media offset maps before playlist `0`. So do not clamp these bounds.
+                    let min_pos = wanted_pos - 10.;
                     let max_pos = wanted_pos + self.buffer_goal + 10.;
 
                     let has_segments_to_delete =
@@ -477,7 +475,7 @@ impl Dispatcher {
                             max_pos
                         );
                         if let (Ok(_), Ok(_)) = (
-                            self.media_element_ref.remove_data(mt, 0., min_pos),
+                            self.media_element_ref.remove_data(mt, f64::MIN, min_pos),
                             self.media_element_ref.remove_data(mt, max_pos, f64::MAX),
                         ) {
                             self.segment_selectors
