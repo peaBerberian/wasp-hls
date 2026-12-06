@@ -3,8 +3,8 @@
  */
 
 import { spawn } from "child_process";
-import { existsSync, readdirSync, watch } from "fs";
-import { join } from "path";
+import { readdirSync, watch } from "fs";
+import { dirname, join } from "path";
 import { cleanBuildDirectory } from "../utils/fs.mjs";
 import { npmExecCommand } from "../utils/exec.mjs";
 import {
@@ -14,7 +14,19 @@ import {
   generateWasmAbi,
 } from "./build.mjs";
 
-/** @typedef {{ roots: string[]; filter: (path: string) => boolean; onChange: () => void }} TreeWatchConfig */
+/**
+ * `roots` are directories watched with all their subdirectories, and their
+ * events go through `filter`.
+ * `files` are exact paths, watched through their parent directory only, and
+ * their events always trigger `onChange`.
+ * All paths are relative to the repository root.
+ * @typedef {{
+ *   roots: string[];
+ *   files?: string[];
+ *   filter: (path: string) => boolean;
+ *   onChange: () => void;
+ * }} TreeWatchConfig
+ */
 
 /**
  * @param {string} root
@@ -60,7 +72,8 @@ export async function watchDemo(root, { release }) {
 
   const watchTree = createTreeWatcher(root, [
     {
-      roots: ["src/rs-core", "src/wasm/abi", "scripts", "."],
+      roots: ["src/rs-core", "src/wasm/abi", "scripts"],
+      files: ["Cargo.toml", "Cargo.lock"],
       filter: (path) =>
         (path.includes("src/rs-core/") &&
           !path.endsWith("src/rs-core/bindings/abi_types.rs") &&
@@ -68,8 +81,6 @@ export async function watchDemo(root, { release }) {
           !path.endsWith("src/rs-core/bindings/js_functions/raw_host.rs")) ||
         path === "src/wasm/abi/wasm-functions.jsonc" ||
         path === "src/wasm/abi/wasm-enums.json" ||
-        path === "Cargo.toml" ||
-        path === "Cargo.lock" ||
         path.endsWith("scripts/generate_wasm_abi_enums.mjs") ||
         path.endsWith("scripts/generate_wasm_abi_bindings.mjs") ||
         path.endsWith("scripts/check_wasm_abi.mjs") ||
@@ -90,12 +101,12 @@ export async function watchDemo(root, { release }) {
       onChange: () => enqueue("worker", () => buildWorker(root, { release })),
     },
     {
-      roots: [".", "demo", "src/ts-main", "src/ts-worker"],
+      roots: ["demo", "src/ts-main", "src/ts-worker"],
+      files: ["src/tsconfig.base.json"],
       filter: (path) =>
         path === "demo/tsconfig.json" ||
         path === "src/ts-main/tsconfig.json" ||
-        path === "src/ts-worker/tsconfig.json" ||
-        path === "src/tsconfig.base.json",
+        path === "src/ts-worker/tsconfig.json",
       onChange: () =>
         enqueue("demo, worker, and main-thread config consumers", async () => {
           await buildWorker(root, { release });
@@ -166,19 +177,23 @@ function createTreeWatcher(root, configs) {
     for (const dir of nextDirectories) {
       const key = watcherKey(watchRoot, dir);
       if (watchers.has(key)) continue;
-      const handle = watch(dir, (_eventType, filename) => {
+      const handle = watchDirectory(dir, (filename) => {
         scheduleRefresh(watchRoot);
-        if (filename == null) return;
-        const relativePath = relativeFromRoot(
-          root,
-          join(dir, filename.toString()),
-        );
+        if (filename === null) {
+          return;
+        }
+        const relativePath = relativeFromRoot(root, join(dir, filename));
         for (const config of configs) {
           if (config.roots.includes(watchRoot) && config.filter(relativePath)) {
             scheduleTrigger(config, relativePath);
           }
         }
       });
+      // The directory was removed after being listed. Its parent's watcher
+      // schedules a new refresh if it comes back.
+      if (handle === null) {
+        continue;
+      }
       watchers.set(key, handle);
     }
   };
@@ -217,11 +232,37 @@ function createTreeWatcher(root, configs) {
     }
   }
 
+  /** @type {import("fs").FSWatcher[]} */
+  const fileDirectoryWatchers = [];
+  const fileDirectories = new Set(
+    configs.flatMap((config) => (config.files ?? []).map((f) => dirname(f))),
+  );
+  for (const dir of fileDirectories) {
+    const absoluteDir = join(root, dir);
+    const handle = watchDirectory(absoluteDir, (filename) => {
+      if (filename === null) {
+        return;
+      }
+      const relativePath = relativeFromRoot(root, join(absoluteDir, filename));
+      for (const config of configs) {
+        if (config.files?.includes(relativePath)) {
+          scheduleTrigger(config, relativePath);
+        }
+      }
+    });
+    if (handle === null) {
+      console.warn(`[watch] not watching files in missing directory ${dir}`);
+    } else {
+      fileDirectoryWatchers.push(handle);
+    }
+  }
+
   return {
     close() {
       for (const timer of refreshTimers.values()) clearTimeout(timer);
       for (const timer of triggerTimers.values()) clearTimeout(timer);
       for (const handle of watchers.values()) handle.close();
+      for (const handle of fileDirectoryWatchers) handle.close();
     },
   };
 }
@@ -231,14 +272,48 @@ function createTreeWatcher(root, configs) {
  * @returns {string[]}
  */
 function listDirectories(root) {
-  if (!existsSync(root)) return [];
+  let entries;
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch (error) {
+    // The directory may be missing, or removed while we list its parent.
+    if (isMissingDirectoryError(error)) return [];
+    throw error;
+  }
   const directories = [root];
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
+  for (const entry of entries) {
     if (entry.isDirectory()) {
       directories.push(...listDirectories(join(root, entry.name)));
     }
   }
   return directories;
+}
+
+/**
+ * Watch a single directory, without its subdirectories.
+ * Returns `null` if the directory does not exist (anymore).
+ * @param {string} dir
+ * @param {(filename: string | null) => void} onEvent
+ * @returns {import("fs").FSWatcher | null}
+ */
+function watchDirectory(dir, onEvent) {
+  try {
+    return watch(dir, (_eventType, filename) =>
+      onEvent(filename == null ? null : filename.toString()),
+    );
+  } catch (error) {
+    if (isMissingDirectoryError(error)) return null;
+    throw error;
+  }
+}
+
+/**
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+function isMissingDirectoryError(error) {
+  const code = /** @type {NodeJS.ErrnoException} */ (error)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
 }
 
 /**
