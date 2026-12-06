@@ -1,5 +1,5 @@
 import idGenerator from "../ts-common/idGenerator.ts";
-import logger from "../ts-common/logger.ts";
+import logger, { LoggerLevel } from "../ts-common/logger.ts";
 import monotonicNow from "../ts-common/monotonicNow.ts";
 import QueuedSourceBuffer, {
   SourceBufferOperationCancelledError,
@@ -1020,7 +1020,7 @@ export function appendBuffer(
       if (transmuxedData !== null) {
         segment = transmuxedData.data;
         if (transmuxedData.timingInfo !== undefined) {
-          if (logger.hasLevel(LogLevel.Debug)) {
+          if (logger.hasLevel(LoggerLevel.Debug)) {
             const startString = (
               transmuxedData.timingInfo.start /
               transmuxedData.timingInfo.timescale
