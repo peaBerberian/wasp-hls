@@ -433,6 +433,14 @@ export default class WaspHlsPlayer extends EventEmitter<WaspHlsPlayerEvents> {
       error: null,
     };
     this.trigger("playerStateChange", PlayerState.Loading);
+    if (
+      this.__worker__ === null ||
+      this.__contentMetadata__?.contentId !== contentId
+    ) {
+      // A listener disposed the player, stopped or loaded another content
+      return;
+    }
+    const worker = this.__worker__;
 
     let startingPosition;
     if (opts?.startingPosition !== undefined) {
@@ -465,7 +473,7 @@ export default class WaspHlsPlayer extends EventEmitter<WaspHlsPlayerEvents> {
         }
       }
     }
-    postMessageToWorker(this.__worker__, {
+    postMessageToWorker(worker, {
       type: MainMessageType.LoadContent,
       value: {
         contentId,

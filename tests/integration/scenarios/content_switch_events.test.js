@@ -3,6 +3,7 @@ import {
   waitForLoadedState,
   waitForPlayerEvent,
 } from "../../utils/player_test_tools.js";
+import { createTestWorker } from "../../utils/create_test_worker.js";
 import sleep from "../../utils/sleep.js";
 import { getVodScenarioUrl } from "../../utils/vod_scenarios.js";
 import setupPlayer from "../utils/player_setup";
@@ -350,4 +351,87 @@ describe("Content switching and stopping from player events", function () {
       testCase.assertPostStop(recorder, stopSnapshot);
     });
   }
+});
+
+describe("Player methods called from the Loading event", function () {
+  const ctx = setupPlayer({ createWorker: () => createTestWorker() });
+
+  function getFetchedUrls() {
+    return ctx.workerHandle.telemetry
+      .getEvents()
+      .filter((event) => event.type === "fetch-start")
+      .map((event) => event.url);
+  }
+
+  function onFirstLoadingState(action) {
+    let hasTriggered = false;
+    ctx.player.addEventListener("playerStateChange", (state) => {
+      if (hasTriggered || state !== "Loading") {
+        return;
+      }
+      hasTriggered = true;
+      action();
+    });
+  }
+
+  it(
+    "only loads the content loaded from the Loading event",
+    { timeout: TEST_TIMEOUT_MS },
+    async () => {
+      const outerUrl = getVodScenarioUrl(AUDIO_SCENARIO);
+      const innerUrl = getVodScenarioUrl(TRACKLESS_SCENARIO);
+      onFirstLoadingState(() => {
+        ctx.player.load(innerUrl);
+      });
+
+      ctx.player.load(outerUrl);
+      await waitForLoadedState(
+        ctx.player,
+        ctx.videoElement,
+        () => ctx.lastPlayerError,
+      );
+      expect(getFetchedUrls()).toContain(innerUrl);
+      expect(getFetchedUrls()).not.toContain(outerUrl);
+      expect(ctx.player.getAudioTrackList()).toEqual([]);
+    },
+  );
+
+  it(
+    "does not load a content stopped from the Loading event",
+    { timeout: TEST_TIMEOUT_MS },
+    async () => {
+      const stoppedUrl = getVodScenarioUrl(AUDIO_SCENARIO);
+      const nextUrl = getVodScenarioUrl(TRACKLESS_SCENARIO);
+      onFirstLoadingState(() => {
+        ctx.player.stop();
+      });
+
+      ctx.player.load(stoppedUrl);
+      expect(ctx.player.getPlayerState()).toEqual("Stopped");
+
+      // The Worker handles messages in order, so once the next content is
+      // loaded, a load request for the stopped content would have been seen.
+      ctx.player.load(nextUrl);
+      await waitForLoadedState(
+        ctx.player,
+        ctx.videoElement,
+        () => ctx.lastPlayerError,
+      );
+      expect(getFetchedUrls()).toContain(nextUrl);
+      expect(getFetchedUrls()).not.toContain(stoppedUrl);
+    },
+  );
+
+  it(
+    "does not throw when the player is disposed from the Loading event",
+    { timeout: TEST_TIMEOUT_MS },
+    () => {
+      onFirstLoadingState(() => {
+        ctx.player.dispose();
+      });
+      expect(() => {
+        ctx.player.load(getVodScenarioUrl(TRACKLESS_SCENARIO));
+      }).not.toThrow();
+    },
+  );
 });
