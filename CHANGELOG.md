@@ -10,6 +10,11 @@
 - Don't freeze on an fMP4 box with a 64-bit size of `0`
 - Report a `WaspSegmentParsingError` instead of leaving the player in a broken state when inspecting a segment throws (e.g. a malformed MPEG-TS segment)
 - Fail with a `WaspSegmentParsingError` on fMP4 initialization segments without usable track information, instead of reusing the one from the previous initialization segment
+- Fix buffer removal and gap jumping when playlist positions differ from media timestamps
+- Don't jump over buffer holes while pending appends could still fill them
+- Don't get stuck on buffer holes after all segments have been loaded
+- Don't keep downloading the same segment if appending it leaves the same hole in the buffer
+- `segmentMaxRetry`, `multiVariantPlaylistMaxRetry` and `mediaPlaylistMaxRetry`: values above 2147483647, such as `Infinity`, now mean 2147483647 retries. Before, they could lead to no retry, infinite retries or an arbitrary retry count
 - Calling `load`, `stop` or `dispose` when a `playerStateChange` event announces `"Loading"` no longer loads the previous content in the background (`load`, `stop`) or throws (`dispose`)
 - Don't freeze or lose audio on raw AAC segments with ADTS frames of 2048 bytes or more
 - Don't freeze on ADTS frames announcing no payload
@@ -18,6 +23,9 @@
 
 - When a pushed segments leads to partial data in the buffer due to a `QuotaExceededError`, re-push that segment to prevent a hole in the buffer
 - Report fMP4 initialization segments whose box sizes are smaller than their header as a `WaspSegmentParsingError` before pushing them, instead of a `WaspSourceBufferError`
+- Don't skip playable data before a buffer hole while rebuffering
+- When seeking, retry segments who have sensible partial data is missing from the buffer
+- Don't repeatedly jump over the same buffer hole while the previous seek is still pending
 - Prefix all logs with a timestamp in milliseconds since page load, comparable between the main thread and the worker
 
 ## v0.6.0 (2026-10-20)
