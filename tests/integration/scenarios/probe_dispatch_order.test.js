@@ -413,10 +413,14 @@ it.each([0, 2, 100])("quota removal, offset %s", async (mediaOffset) => {
       new JsTimeRanges(new Float64Array(mediaRanges([0, 4, 6, 32]))),
     );
     expect(ctx.removals).toEqual([
+      // Media before playlist 0 is also old data. It is empty for small offsets.
+      ...(mediaOffset > 10
+        ? [{ bufferId, start: 0, end: mediaOffset - 10 }]
+        : []),
       { bufferId, start: mediaOffset + 15, end: Number.MAX_VALUE },
     ]);
     expect(ctx.errors).toEqual([]);
-    // The empty prefix removal is skipped. Complete the tail removal.
+    // An empty prefix removal is skipped. Complete the sent removals.
     for (const removal of ctx.removals) {
       ctx.dispatcher.on_source_buffer_update(
         removal.bufferId,
@@ -498,7 +502,11 @@ it("requests a cancelled initialization again when recovery resumes after the fa
       new JsTimeRanges(new Float64Array(ranges)),
     );
     const requestCount = ctx.requests.length;
-    expect(ctx.removals).toHaveLength(1);
+    // Playlist 9s minus 10s is media 1s, so media 0-1s is removed too.
+    expect(ctx.removals).toEqual([
+      { bufferId, start: 0, end: 1 },
+      { bufferId, start: 30, end: Number.MAX_VALUE },
+    ]);
     const afterCleanup = [2, 6, 8, 10, 12, 30];
     for (const removal of ctx.removals) {
       ctx.dispatcher.on_source_buffer_update(

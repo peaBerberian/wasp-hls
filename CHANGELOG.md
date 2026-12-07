@@ -22,6 +22,7 @@
 ### Other
 
 - When a pushed segments leads to partial data in the buffer due to a `QuotaExceededError`, re-push that segment to prevent a hole in the buffer
+- After a `QuotaExceededError`, also remove old data placed before the playlist's start
 - Report fMP4 initialization segments whose box sizes are smaller than their header as a `WaspSegmentParsingError` before pushing them, instead of a `WaspSourceBufferError`
 - Don't skip playable data before a buffer hole while rebuffering
 - When seeking, retry segments who have sensible partial data is missing from the buffer
