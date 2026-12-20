@@ -23,7 +23,8 @@ use crate::{
         ProbeSegmentMetadata, SetAudioTrackResponse,
     },
     requester::{
-        FinishedRequestType, PlaylistFileType, PlaylistRequestInfo, RetryResult, SegmentRequestInfo,
+        FinishedRequestType, PlaylistFileType, PlaylistRequestInfo, Requester, RetryResult,
+        SegmentRequestInfo,
     },
     segment_selector::{MostNeededSegmentInfo, NeededSegmentInfo, SegmentSelectionCandidate},
     utils::{logger::*, url::Url},
@@ -950,8 +951,20 @@ impl Dispatcher {
 
         let was_already_locked = self.requester.lock_segment_requests();
         self.requester.update_base_position(Some(wanted_pos));
-        self.check_requested_segments_still_needed();
-        self.check_segments_to_request();
+
+        if self.ensure_ready_to_load_segments() {
+            let recommendation = self.compute_optimal_variant();
+            for media_type in [MediaType::Video, MediaType::Audio] {
+                self.select_and_schedule_segment(media_type, recommendation);
+            }
+            self.announce_current_variant();
+        } else {
+            for media_type in [MediaType::Video, MediaType::Audio] {
+                self.media_element_ref
+                    .set_expected_media(media_type, ExpectedMedia::Unknown);
+            }
+        }
+
         if !was_already_locked {
             self.requester.unlock_segment_requests();
         }
@@ -963,9 +976,6 @@ impl Dispatcher {
     /// Always cancel media requests outside the wanted buffer window. For useful requests,
     /// only an urgent adaptive switch may replace a fetch in progress. Queued requests and
     /// requests waiting for retry are reconsidered for every switch.
-    ///
-    /// Reconsider pending requests when playback conditions change, including seeks and
-    /// regular ticks. Both candidates come from the same ABR recommendation.
     pub(super) fn check_requested_segments_still_needed(&mut self) {
         for media_type in [MediaType::Audio, MediaType::Video] {
             self.check_requested_segment_still_needed(media_type);
@@ -978,16 +988,7 @@ impl Dispatcher {
         if !self.requester.has_segment_request_pending(media_type) {
             return false;
         }
-        if self.segment_request_contexts.has(|context| {
-            matches!(
-                context,
-                PendingSegmentRequest::Probe {
-                    requested_media_type: Some(probe_type),
-                    ..
-                } if *probe_type == media_type
-            )
-        }) {
-            // Probes establish the metadata needed to resume ordinary selection.
+        if self.has_pending_probe(media_type) {
             return true;
         }
 
@@ -1068,21 +1069,24 @@ impl Dispatcher {
             }
             return waiting_for_playlist;
         };
-        let still_needed = {
-            if let Some(init) = needed.init_segment() {
-                self.requester
-                    .is_requesting_segment(media_type, init.url(), init.byte_range())
-            } else if let Some((media, _)) = needed.media_segment() {
-                self.requester
-                    .is_requesting_segment(media_type, media.url(), media.byte_range())
-            } else {
-                false
-            }
-        };
+        let still_needed = request_matches_selection(&self.requester, media_type, needed);
         if !still_needed {
             self.abort_segment_requests_with_type(media_type);
         }
         still_needed
+    }
+
+    /// Probes establish the metadata needed for ordinary selection.
+    fn has_pending_probe(&self, media_type: MediaType) -> bool {
+        self.segment_request_contexts.has(|context| {
+            matches!(
+                context,
+                PendingSegmentRequest::Probe {
+                    requested_media_type: Some(probe_type),
+                    ..
+                } if *probe_type == media_type
+            )
+        })
     }
 
     // If `true`, the current pending request for the given `MediaType` should be interrupted.
@@ -1144,9 +1148,8 @@ impl Dispatcher {
         recommendation: Option<AdaptiveVariantSelection>,
     ) {
         if self.requester.has_segment_request_pending(media_type) {
-            // XXX TODO: This reports what the pending request adds, not what loading may add.
-            // E.g. with a request for 20s pending, if the browser evicts 4s-8s, selection will
-            // reload it after that request, yet `From(20)` lets the stall resolver jump over it.
+            // TODO: Between seeks, a pending request can still hide an earlier reload after
+            // eviction, letting stall recovery skip a hole selection would refill.
             // Initialization requests have no timing information.
             let expected = self
                 .requester
@@ -1156,6 +1159,21 @@ impl Dispatcher {
                 });
             self.media_element_ref
                 .set_expected_media(media_type, expected);
+            return;
+        }
+        self.select_and_schedule_segment(media_type, recommendation);
+    }
+
+    /// Select what to load, replacing an ordinary pending request only when this selection
+    /// shows that a different resource (or no resource) is needed now.
+    fn select_and_schedule_segment(
+        &mut self,
+        media_type: MediaType,
+        recommendation: Option<AdaptiveVariantSelection>,
+    ) {
+        if self.has_pending_probe(media_type) {
+            self.media_element_ref
+                .set_expected_media(media_type, ExpectedMedia::Unknown);
             return;
         }
         let Some(pl_store) = self.playlist_store.as_ref() else {
@@ -1187,6 +1205,25 @@ impl Dispatcher {
             );
         let refresh_id = selected.playlist_to_refresh();
         let needed_now = needed_before(&selected, wanted_position, goal_end);
+        let request_pending = self.requester.has_segment_request_pending(media_type);
+        let keep_request = request_pending
+            && match needed_now {
+                Some(needed) => request_matches_selection(&self.requester, media_type, needed),
+                // No answer yet is different from knowing that nothing needs to load now.
+                None => !selected.loading_complete() && selected.needed_segments().is_none(),
+            };
+        if keep_request {
+            let expected = needed_now
+                .filter(|needed| needed.init_segment().is_none())
+                .and_then(|needed| needed.media_segment())
+                .map_or(ExpectedMedia::Unknown, |(media, _)| {
+                    ExpectedMedia::From(media.start())
+                });
+            self.media_element_ref
+                .set_expected_media(media_type, expected);
+            self.follow_media_playlist(media_type, refresh_id);
+            return;
+        }
         // Stays `Unknown` while a segment is needed now, until a request for it is made below.
         let expected = if selected.loading_complete() {
             ExpectedMedia::Nothing
@@ -1217,6 +1254,9 @@ impl Dispatcher {
             };
             (needed.variant_id(), init, media, needed.known_gap_start())
         });
+        if request_pending {
+            self.abort_segment_requests_with_type(media_type);
+        }
         self.follow_media_playlist(media_type, refresh_id);
         let Some((variant_id, init, media, known_gap_start)) = needed else {
             self.ready_probe_segments.clear_media_type(media_type);
@@ -1657,6 +1697,21 @@ fn sync_media_source_duration(pl_store: &PlaylistStore, media_element: &MediaEle
         // Infinity or high numbers for various devices.
         // TODO: To perhaps isolate in compatibility related-code to make it clearer.
         media_element.set_duration(u32::MAX as f64);
+    }
+}
+
+/// Compare the pending request to the resource that would be requested next (init first).
+fn request_matches_selection(
+    requester: &Requester,
+    media_type: MediaType,
+    needed: &NeededSegmentInfo<'_>,
+) -> bool {
+    if let Some(init) = needed.init_segment() {
+        requester.is_requesting_segment(media_type, init.url(), init.byte_range())
+    } else if let Some((media, _)) = needed.media_segment() {
+        requester.is_requesting_segment(media_type, media.url(), media.byte_range())
+    } else {
+        false
     }
 }
 

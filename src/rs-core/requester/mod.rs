@@ -476,7 +476,7 @@ impl Requester {
     /// Returns `false` if the segment's request is either already finished or if it has never been
     /// communicated to the `Requester`.
     pub(crate) fn is_requesting_segment(
-        &mut self,
+        &self,
         media_type: MediaType,
         url: &Url,
         byte_range: Option<&ByteRange>,

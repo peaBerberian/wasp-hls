@@ -164,14 +164,18 @@ async function createProbeHarness({
     return id;
   }
 
-  function start(name = "first") {
-    dispatcher.load_content(`https://example.com/${name}-master.m3u8`);
-    finish(
-      `${name}-master.m3u8`,
-      singleTrack
-        ? `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n${name}-video.m3u8\n`
-        : `#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",DEFAULT=YES,URI="${name}-audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO="audio"\n${name}-video.m3u8\n`,
+  function start(name = "first", { directMedia = false } = {}) {
+    dispatcher.load_content(
+      `https://example.com/${name}-${directMedia ? "video" : "master"}.m3u8`,
     );
+    if (!directMedia) {
+      finish(
+        `${name}-master.m3u8`,
+        singleTrack
+          ? `#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\n${name}-video.m3u8\n`
+          : `#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="English",DEFAULT=YES,URI="${name}-audio.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO="audio"\n${name}-video.m3u8\n`,
+      );
+    }
     for (const type of singleTrack ? ["video"] : ["video", "audio"]) {
       const duration = type === "audio" ? audioDuration : 4;
       const init =
@@ -839,6 +843,55 @@ it.each(
       expect(
         ctx.requests.filter((request) => !request.finished && !request.aborted),
       ).toEqual([]);
+      expect(ctx.errors).toEqual([]);
+    } finally {
+      ctx.dispatcher.stop();
+      ctx.dispatcher.free();
+    }
+  },
+);
+
+it.each(
+  [false, true].flatMap((directMedia) =>
+    [false, true].map((buffered) => ({ directMedia, buffered })),
+  ),
+)(
+  "keeps an in-flight request after a seek only if it is still next: %j",
+  async ({ directMedia, buffered }) => {
+    const ctx = await createProbeHarness({
+      mediaDuration: 40,
+      mediaOffset: 0,
+      singleTrack: true,
+    });
+    const observe = (position, ranges, reason = PlaybackTickReason.Requested) =>
+      observeBuffers(ctx, position, ranges, undefined, ranges, {
+        reason,
+        duration: 40,
+        lastMediaCommandNumber: ctx.mediaCommandNumber,
+      });
+    try {
+      ctx.start("first", { directMedia });
+      ctx.completeAppends();
+      for (let index = 1; index < 8; index++) {
+        ctx.finish(`first-video-${index}.ts`);
+        ctx.completeAppends();
+        if (index === 5) observe(20, [0, 24]);
+      }
+      observe(24, [0, 32]);
+      const extension = ctx.requests.find((r) =>
+        r.url.endsWith("first-video-8.ts"),
+      );
+      expect(extension).toMatchObject({ finished: false, aborted: false });
+      observe(24, [8, 32]);
+
+      observe(buffered ? 10 : 6, [8, 32], PlaybackTickReason.Seeking);
+      expect(extension.aborted).toBe(!buffered);
+      expect(
+        ctx.requests
+          .filter((r) => !r.finished && !r.aborted)
+          .map((r) => r.url.split("/").at(-1)),
+      ).toEqual([buffered ? "first-video-8.ts" : "first-video-1.ts"]);
+      expect(ctx.seeks).toEqual([]);
       expect(ctx.errors).toEqual([]);
     } finally {
       ctx.dispatcher.stop();
