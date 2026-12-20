@@ -3,8 +3,10 @@ pub(crate) type SegmentRequestId = u32;
 use std::collections::HashMap;
 
 use crate::{
-    bindings::MediaType, media_element::SegmentQualityContext, parser::PlaylistSequenceInfo,
-    playlist_store::ProbeSegmentMetadata,
+    bindings::MediaType,
+    media_element::SegmentQualityContext,
+    parser::PlaylistSequenceInfo,
+    playlist_store::{MediaPlaylistPermanentId, ProbeSegmentMetadata},
 };
 
 /// Simple store util which maps pending async segment operations to an u32
@@ -89,6 +91,8 @@ pub(crate) enum PendingSegmentRequest {
         variant_id: u32,
         /// The `MediaType` the initialization segment is linked to.
         media_type: MediaType,
+        /// Initialization segment IDs are local to a Media Playlist.
+        playlist_id: MediaPlaylistPermanentId,
         /// Unique identifier identifying that initialization segment for the
         /// corresponding media and `MediaType`.
         init_segment_id: f64,

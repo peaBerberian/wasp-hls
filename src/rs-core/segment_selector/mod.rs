@@ -104,6 +104,45 @@ impl NextSegmentSelectors {
         self.video.restart_from_position(pos);
     }
 
+    /// If any type has a replacement, use the replacement variant for all types.
+    pub(crate) fn select(
+        &mut self,
+        inputs: [SelectionInput<'_>; 2],
+    ) -> [(MediaType, Option<MostNeededSegmentInfo>); 2] {
+        let inspected = inputs.map(|input| {
+            let replacement = input.replacement.map_or(Replacement::None, |candidate| {
+                self.get(input.media_type)
+                    .find_replacement_segment(&candidate, input.inventory)
+            });
+            (input, replacement)
+        });
+        let replacing = inspected
+            .iter()
+            .any(|(_, replacement)| matches!(replacement, Replacement::Segment(_)));
+        inspected.map(|(input, replacement)| {
+            let candidate = if replacing {
+                input.replacement
+            } else {
+                input.addition
+            };
+            let selected = candidate.map(|candidate| {
+                self.get_mut(input.media_type).most_needed_segment(
+                    candidate,
+                    replacement,
+                    input.inventory,
+                )
+            });
+            (input.media_type, selected)
+        })
+    }
+
+    fn get(&self, media_type: MediaType) -> &NextSegmentSelector {
+        match media_type {
+            MediaType::Audio => &self.audio,
+            MediaType::Video => &self.video,
+        }
+    }
+
     /// Get the unique `NextSegmentSelector` for the type of media communicated as a mutable
     /// reference.
     ///
@@ -230,7 +269,12 @@ impl NextSegmentSelector {
     /// Calling this method allows to indicate that the initialization segment identified by `id`
     /// was requested and as such, doesn't need to be returned anymore by this
     /// `NextSegmentSelector`.
-    pub(crate) fn validate_init(&mut self, id: f64) {
+    pub(crate) fn validate_init(&mut self, playlist_id: MediaPlaylistPermanentId, id: f64) {
+        // Selection may have changed playlists while the request was pending.
+        if self.last_playlist_id != Some(playlist_id) {
+            self.invalidate_init();
+            return;
+        }
         if let InitializationSegmentSelectorStatus::Unvalidated(expected_id) = self.init_status {
             if expected_id != id {
                 log_warn!(
@@ -278,44 +322,27 @@ impl NextSegmentSelector {
     /// The caller decides whether it should be loaded now, e.g. by comparing its start to a buffer
     /// goal. Replacements are always proposed before additions placed after them.
     ///
-    /// `addition_candidate` is used to extend the buffer; `replacement_candidate` is used to
-    /// replace lower-quality media already in the buffer. Both can be equal to the same segment
-    /// list if it doesn't matter.
-    ///
-    /// The returned playlist to follow may differ from the one of the segment returned now: e.g. an
-    /// addition can be requested while the replacement candidate's list is updated.
+    /// A replacement must come from the same playlist as `candidate`. A missing
+    /// playlist can be fetched while extending the buffer from `candidate`.
     ///
     /// Once returned, the segment objects returned by this method have to be "validated" if they
     /// do have been requested, to avoid just getting the same segment on the next
     /// `most_needed_segment` call.
     /// To "validate" a segment, you can call `validate_init` if we're talking about an
     /// initialization segment, or `validate_media` if we're talking about a media segment.
-    pub(crate) fn most_needed_segment<'a>(
+    fn most_needed_segment(
         &mut self,
-        addition_candidate: SegmentSelectionCandidate<'a>,
-        replacement_candidate: SegmentSelectionCandidate<'a>,
+        candidate: SegmentSelectionCandidate<'_>,
+        replacement: Replacement<'_>,
         inventory: &[BufferedChunk],
-    ) -> MostNeededSegmentInfo<'a> {
-        let (selected_candidate, replacement_segment, playlist_to_refresh) =
-            match self.find_replacement_segment(&replacement_candidate, inventory) {
-                SegmentProposition::Segment(segment) => (
-                    replacement_candidate,
-                    Some(segment),
-                    replacement_candidate.context.playlist_id(),
-                ),
-                SegmentProposition::NeedsPlaylistUpdate => (
-                    addition_candidate,
-                    None,
-                    replacement_candidate.context.playlist_id(),
-                ),
-                SegmentProposition::None => (
-                    addition_candidate,
-                    None,
-                    addition_candidate.context.playlist_id(),
-                ),
-            };
-
-        let Some(segment_list) = selected_candidate.playlist else {
+    ) -> MostNeededSegmentInfo {
+        let context = &candidate.context;
+        let selected_playlist_id = context.playlist_id();
+        let playlist_to_refresh = match replacement {
+            Replacement::NeedsPlaylist(id) => id,
+            _ => selected_playlist_id,
+        };
+        let Some(segment_list) = candidate.playlist else {
             // The playlist doesn't seem to be fetched yet
             return MostNeededSegmentInfo {
                 needed_segments: None,
@@ -324,8 +351,10 @@ impl NextSegmentSelector {
             };
         };
 
-        let context = &selected_candidate.context;
-        let selected_playlist_id = context.playlist_id();
+        let replacement_segment = match replacement {
+            Replacement::Segment(segment) => Some(segment),
+            _ => None,
+        };
         let previous_playlist_id = self.last_playlist_id;
         let has_quality_changed =
             previous_playlist_id.is_some() && previous_playlist_id != Some(selected_playlist_id);
@@ -373,7 +402,7 @@ impl NextSegmentSelector {
             let Some(segment) =
                 self.advance_to_next_segment_to_load(segment_list.media(), context, inventory)
             else {
-                let loading_complete = selected_candidate.is_ended
+                let loading_complete = candidate.is_ended
                     && !segment_list.media().is_empty()
                     && segment_list.media().iter().all(|segment| {
                         segment.duration() <= 0.
@@ -423,9 +452,13 @@ impl NextSegmentSelector {
         MostNeededSegmentInfo {
             loading_complete: false,
             needed_segments: Some(NeededSegmentInfo {
-                variant_id: selected_candidate.variant_id,
-                media_segment: Some((most_needed_segment, associated_init.map(|init| init.id()))),
-                init_segment,
+                variant_id: candidate.variant_id,
+                context: candidate.context,
+                media_segment: Some((
+                    most_needed_segment.clone(),
+                    associated_init.map(|init| init.id()),
+                )),
+                init_segment: init_segment.cloned(),
                 known_gap_start,
             }),
             playlist_to_refresh,
@@ -467,19 +500,18 @@ impl NextSegmentSelector {
         (gap_start < segment.start()).then_some(gap_start)
     }
 
-    /// Find the first replacement segment that can replace buffered media and has not been validated.
-    /// Negative inspection results are not remembered: live lists and inventory may change.
-    /// Cached segments may be proposed while their playlist is refreshed.
+    /// Find the first segment that can replace lower-quality buffered media.
     fn find_replacement_segment<'a>(
         &self,
-        replacement_candidate: &SegmentSelectionCandidate<'a>,
+        candidate: &SegmentSelectionCandidate<'a>,
         inventory: &[BufferedChunk],
-    ) -> SegmentProposition<'a> {
+    ) -> Replacement<'a> {
+        let playlist_id = candidate.context.playlist_id();
         let Some(first_index) = inventory
             .iter()
             .position(|chunk| chunk.playlist_end() > self.base_pos)
         else {
-            return SegmentProposition::None;
+            return Replacement::None;
         };
         let mut previous_end = self.base_pos;
         for chunk in &inventory[first_index..] {
@@ -496,20 +528,19 @@ impl NextSegmentSelector {
             // which starts near the playhead and defeats the required lead below.
             let required_lead =
                 MIN_FAST_QUALITY_SWITCH_LEAD_SECONDS.max(chunk_end - chunk.playlist_start());
-            let can_replace = chunk.is_worse_than(&replacement_candidate.context)
+            let can_replace = chunk.is_worse_than(&candidate.context)
                 && previous_end - self.base_pos > required_lead;
             if can_replace {
-                let Some(list) = replacement_candidate.playlist else {
-                    return SegmentProposition::NeedsPlaylistUpdate;
+                let Some(list) = candidate.playlist else {
+                    return Replacement::NeedsPlaylist(playlist_id);
                 };
                 if let Some(segment) = list.media().iter().find(|seg| {
                     seg.duration() > 0.
                         && seg.end() > previous_end
-                        && !self
-                            .was_segment_validated(replacement_candidate.context.playlist_id(), seg)
+                        && !self.was_segment_validated(playlist_id, seg)
                         && seg.start() < chunk_end
                 }) {
-                    return SegmentProposition::Segment(segment);
+                    return Replacement::Segment(segment);
                 }
                 // TODO: If this replaceable range lies beyond the cached live playlist's window,
                 // ask to refresh the replacement playlist while continuing additions. Otherwise,
@@ -518,7 +549,7 @@ impl NextSegmentSelector {
 
             previous_end = chunk_end;
         }
-        SegmentProposition::None
+        Replacement::None
     }
 
     fn was_segment_validated(
@@ -584,6 +615,8 @@ impl NextSegmentSelector {
                     "Selector: Skipped segment can no longer be skipped (s:{})",
                     seg_start
                 );
+                // TODO: If several skipped segments lose coverage, the next call can
+                // advance past this one before it has been validated.
                 self.skipped_segments.remove(seg_index);
                 return Some(seg_start);
             }
@@ -757,21 +790,23 @@ pub(crate) struct SegmentSelectionCandidate<'a> {
     pub(crate) is_ended: bool,
 }
 
-/// Candidate for a segment that could be loaded for a given set of criteria.
-enum SegmentProposition<'a> {
-    /// None seems to match the given criteria currently.
+pub(crate) struct SelectionInput<'a> {
+    pub(crate) media_type: MediaType,
+    pub(crate) addition: Option<SegmentSelectionCandidate<'a>>,
+    pub(crate) replacement: Option<SegmentSelectionCandidate<'a>>,
+    pub(crate) inventory: &'a [BufferedChunk],
+}
+
+#[derive(Clone, Copy)]
+enum Replacement<'a> {
     None,
-    /// A segment matching the criteria might be found if/when refreshing the corresponding
-    /// Media Playlist.
-    NeedsPlaylistUpdate,
-    /// There's a proposition matching given criteria.
+    NeedsPlaylist(MediaPlaylistPermanentId),
     Segment(&'a MediaSegmentInfo),
 }
 
-pub(crate) struct MostNeededSegmentInfo<'a> {
-    /// Next segments to request, whether or not they are needed now. They may come from
-    /// addition_candidate while replacement_candidate's playlist is updated.
-    needed_segments: Option<NeededSegmentInfo<'a>>,
+pub(crate) struct MostNeededSegmentInfo {
+    /// Next segments to request, whether or not they are needed now.
+    needed_segments: Option<NeededSegmentInfo>,
     /// All required media through the end of a finalized playlist has been supplied.
     loading_complete: bool,
     /// ID of the playlist that should be fetched or normally refreshed. It may differ from
@@ -779,12 +814,12 @@ pub(crate) struct MostNeededSegmentInfo<'a> {
     playlist_to_refresh: MediaPlaylistPermanentId,
 }
 
-impl<'a> MostNeededSegmentInfo<'a> {
+impl MostNeededSegmentInfo {
     pub(crate) fn loading_complete(&self) -> bool {
         self.loading_complete
     }
 
-    pub(crate) fn needed_segments(&self) -> Option<&NeededSegmentInfo<'a>> {
+    pub(crate) fn needed_segments(&self) -> Option<&NeededSegmentInfo> {
         self.needed_segments.as_ref()
     }
 
@@ -795,10 +830,8 @@ impl<'a> MostNeededSegmentInfo<'a> {
 
 /// Segment information for segments that may now be loaded as returned by the
 /// `NextSegmentSelector`.
-///
-/// Its lifetime is generally linked to the `MediaPlaylist` to which those information are
-/// initially linked to.
-pub(crate) struct NeededSegmentInfo<'a> {
+pub(crate) struct NeededSegmentInfo {
+    pub(crate) context: SegmentQualityContext,
     // Variant linked to the segment(s) that should be loaded.
     variant_id: u32,
     /// The initialization segment that should now be needed, corresponding to the inner
@@ -806,31 +839,31 @@ pub(crate) struct NeededSegmentInfo<'a> {
     ///
     /// `None` either if there's no needed initialization segment or if we consider that the last
     /// validated one is still compatible.
-    init_segment: Option<&'a InitSegmentInfo>,
+    init_segment: Option<InitSegmentInfo>,
     /// The media segment to load and its associated initialization ID, even if already validated.
     ///
     /// `None` if no media segment is currently needed.
-    media_segment: Option<(&'a MediaSegmentInfo, Option<f64>)>,
+    media_segment: Option<(MediaSegmentInfo, Option<f64>)>,
     /// Start of the known gap just before the media segment, in playlist seconds: nothing will be
     /// loaded between it and the segment's start. `None` if there is no such gap.
     known_gap_start: Option<f64>,
 }
 
-impl<'a> NeededSegmentInfo<'a> {
+impl NeededSegmentInfo {
     pub(crate) fn variant_id(&self) -> u32 {
         self.variant_id
     }
 
     /// Returns the media segment to load and its associated initialization ID, if needed.
-    pub(crate) fn media_segment(&self) -> Option<(&'a MediaSegmentInfo, Option<f64>)> {
-        self.media_segment
+    pub(crate) fn media_segment(&self) -> Option<(&MediaSegmentInfo, Option<f64>)> {
+        self.media_segment.as_ref().map(|(media, id)| (media, *id))
     }
 
     /// Returns the initialization segment that should be loaded.
     ///
     /// `None` if no initialization segment exists or the last validated one is still compatible.
     pub(crate) fn init_segment(&self) -> Option<&InitSegmentInfo> {
-        self.init_segment
+        self.init_segment.as_ref()
     }
 
     /// Start of the known gap just before the media segment, in playlist seconds: nothing will be
@@ -895,7 +928,8 @@ impl SegmentCursor {
 #[cfg(test)]
 mod tests {
     use super::{
-        NextSegmentSelector, NextSegmentSelectors, SegmentCursor, SegmentSelectionCandidate,
+        MostNeededSegmentInfo, NextSegmentSelector, NextSegmentSelectors, Replacement,
+        SegmentCursor, SegmentSelectionCandidate,
     };
     use crate::{
         bindings::MediaType,
@@ -903,6 +937,25 @@ mod tests {
         parser::{MediaPlaylistPermanentId, MediaSegmentInfo, SegmentList, TopLevelPlaylist},
         utils::url::Url,
     };
+
+    impl NextSegmentSelector {
+        /// Apply the rule of `NextSegmentSelectors::select` when only this type is selected:
+        /// use `replacement` only if it can replace buffered media.
+        fn select_single_type(
+            &mut self,
+            addition: SegmentSelectionCandidate<'_>,
+            replacement: SegmentSelectionCandidate<'_>,
+            inventory: &[BufferedChunk],
+        ) -> MostNeededSegmentInfo {
+            let found = self.find_replacement_segment(&replacement, inventory);
+            let candidate = if matches!(found, Replacement::Segment(_)) {
+                replacement
+            } else {
+                addition
+            };
+            self.most_needed_segment(candidate, found, inventory)
+        }
+    }
 
     fn test_playlist_id(id: u32) -> MediaPlaylistPermanentId {
         MediaPlaylistPermanentId::new_for_test(id)
@@ -954,7 +1007,7 @@ mod tests {
         inventory: &[BufferedChunk],
     ) -> Option<f64> {
         selector
-            .most_needed_segment(
+            .select_single_type(
                 candidate(list, context),
                 candidate(list, context),
                 inventory,
@@ -1182,7 +1235,7 @@ mod tests {
         }
 
         let next =
-            selector.most_needed_segment(candidate(list, &context), candidate(list, &context), &[]);
+            selector.select_single_type(candidate(list, &context), candidate(list, &context), &[]);
         assert!(!next.loading_complete());
         assert_eq!(
             next.needed_segments()
@@ -1199,7 +1252,7 @@ mod tests {
             validate(&mut selector, segment, &context);
         }
         let live_end =
-            selector.most_needed_segment(candidate(list, &context), candidate(list, &context), &[]);
+            selector.select_single_type(candidate(list, &context), candidate(list, &context), &[]);
         assert!(live_end.needed_segments().is_none());
         assert!(!live_end.loading_complete());
 
@@ -1208,7 +1261,7 @@ mod tests {
             is_ended: true,
             ..candidate(list, &context)
         };
-        let complete = selector.most_needed_segment(ended, ended, &[]);
+        let complete = selector.select_single_type(ended, ended, &[]);
         assert!(complete.loading_complete());
     }
 
@@ -1228,7 +1281,7 @@ mod tests {
         let mut inventory = vec![BufferedChunk::new_for_test(0., 4., context)];
         validate(&mut selector, &list.media()[0], &context);
 
-        let last = selector.most_needed_segment(ended(), ended(), &inventory);
+        let last = selector.select_single_type(ended(), ended(), &inventory);
         assert!(!last.loading_complete());
         assert_eq!(
             last.needed_segments()
@@ -1243,12 +1296,12 @@ mod tests {
         inventory.push(BufferedChunk::new_for_test(4., 8., context));
         selector.check_for_removed_data(&[(0., 8.)]);
         assert!(selector
-            .most_needed_segment(ended(), ended(), &inventory)
+            .select_single_type(ended(), ended(), &inventory)
             .loading_complete());
 
         // A live playlist may still grow even when all its current media is present.
         assert!(!selector
-            .most_needed_segment(
+            .select_single_type(
                 candidate(list, &context),
                 candidate(list, &context),
                 &inventory
@@ -1260,12 +1313,12 @@ mod tests {
             ..candidate(list, &context)
         };
         assert!(!selector
-            .most_needed_segment(missing(), missing(), &inventory)
+            .select_single_type(missing(), missing(), &inventory)
             .loading_complete());
 
         inventory.pop();
         selector.check_for_removed_data(&[(0., 4.)]);
-        let evicted = selector.most_needed_segment(ended(), ended(), &inventory);
+        let evicted = selector.select_single_type(ended(), ended(), &inventory);
         assert!(!evicted.loading_complete());
         assert_eq!(
             evicted
@@ -1304,7 +1357,7 @@ mod tests {
                 assert_eq!(selector.find_contiguous_buffer_end(&inventory), base_pos);
             }
             assert!(selector
-                .most_needed_segment(ended(), ended(), &inventory)
+                .select_single_type(ended(), ended(), &inventory)
                 .loading_complete());
         }
     }
@@ -1325,11 +1378,11 @@ mod tests {
         let mut inventory = vec![BufferedChunk::new_for_test(4., 8., context)];
         validate(&mut selector, &list.media()[1], &context);
         assert!(selector
-            .most_needed_segment(ended(), ended(), &inventory)
+            .select_single_type(ended(), ended(), &inventory)
             .loading_complete());
 
         selector.restart_from_position(0.);
-        let earlier = selector.most_needed_segment(ended(), ended(), &inventory);
+        let earlier = selector.select_single_type(ended(), ended(), &inventory);
         assert!(!earlier.loading_complete());
         assert_eq!(
             earlier
@@ -1344,7 +1397,7 @@ mod tests {
         validate(&mut selector, &list.media()[0], &context);
         inventory.insert(0, BufferedChunk::new_for_test(0., 4., context));
         assert!(selector
-            .most_needed_segment(ended(), ended(), &inventory)
+            .select_single_type(ended(), ended(), &inventory)
             .loading_complete());
     }
 
@@ -1365,7 +1418,7 @@ mod tests {
                 context,
             ));
         }
-        selector.most_needed_segment(
+        selector.select_single_type(
             candidate(list, &context),
             candidate(list, &context),
             &inventory,
@@ -1373,7 +1426,7 @@ mod tests {
         selector.check_for_removed_data(&[(0., 12.)]);
         inventory.remove(1);
         selector.check_for_removed_data(&[(0., 4.), (8., 12.)]);
-        let selected = selector.most_needed_segment(
+        let selected = selector.select_single_type(
             candidate(list, &context),
             candidate(list, &context),
             &inventory,
@@ -1389,7 +1442,7 @@ mod tests {
             4.
         );
         validate(&mut selector, &list.media()[1], &context);
-        let selected = selector.most_needed_segment(
+        let selected = selector.select_single_type(
             candidate(list, &context),
             candidate(list, &context),
             &inventory,
@@ -1424,7 +1477,7 @@ mod tests {
             ..candidate(list, &context)
         };
         let mut selector = NextSegmentSelector::new(0.);
-        let selected = selector.most_needed_segment(ended(), ended(), &inventory);
+        let selected = selector.select_single_type(ended(), ended(), &inventory);
         assert!(selected.needed_segments().is_none());
         assert!(selected.loading_complete());
     }
@@ -1447,12 +1500,12 @@ mod tests {
         // The inventory lost its entries before append completion. History must
         // still stop duplicate loads, then notice data appearing and disappearing.
         selector.check_for_removed_data(&[]);
-        let selected = selector.most_needed_segment(ended(), ended(), &[]);
+        let selected = selector.select_single_type(ended(), ended(), &[]);
         assert!(selected.loading_complete());
         assert!(selected.needed_segments().is_none());
         selector.check_for_removed_data(&[(0., 12.)]);
         selector.check_for_removed_data(&[(0., 4.), (8., 12.)]);
-        let selected = selector.most_needed_segment(ended(), ended(), &[]);
+        let selected = selector.select_single_type(ended(), ended(), &[]);
         assert!(!selected.loading_complete());
         assert_eq!(
             selected
@@ -1468,14 +1521,14 @@ mod tests {
         // The retry does not restore the missing data: do not request it in a loop.
         for _ in 0..3 {
             selector.check_for_removed_data(&[(0., 4.), (8., 12.)]);
-            let selected = selector.most_needed_segment(ended(), ended(), &[]);
+            let selected = selector.select_single_type(ended(), ended(), &[]);
             assert!(selected.loading_complete());
             assert!(selected.needed_segments().is_none());
         }
         // If data really returns, a separate later removal can be recovered again.
         selector.check_for_removed_data(&[(0., 12.)]);
         selector.check_for_removed_data(&[(0., 4.), (8., 12.)]);
-        let selected = selector.most_needed_segment(ended(), ended(), &[]);
+        let selected = selector.select_single_type(ended(), ended(), &[]);
         assert!(!selected.loading_complete());
         assert_eq!(
             selected
@@ -1505,14 +1558,14 @@ mod tests {
             validate(&mut selector, segment, &context);
         }
         for _ in 0..3 {
-            let selected = selector.most_needed_segment(ended(), ended(), &[]);
+            let selected = selector.select_single_type(ended(), ended(), &[]);
             assert!(selected.needed_segments().is_none());
             assert!(selected.loading_complete());
         }
         // A restart can retry supplied media that was never seen buffered.
         selector.restart_from_position(10.);
         for segment in list.media() {
-            let selected = selector.most_needed_segment(ended(), ended(), &[]);
+            let selected = selector.select_single_type(ended(), ended(), &[]);
             assert_eq!(
                 selected
                     .needed_segments()
@@ -1526,11 +1579,11 @@ mod tests {
             assert!(!selected.loading_complete());
             validate(&mut selector, segment, &context);
         }
-        let selected = selector.most_needed_segment(ended(), ended(), &[]);
+        let selected = selector.select_single_type(ended(), ended(), &[]);
         assert!(selected.needed_segments().is_none());
         assert!(selected.loading_complete());
         selector.reset(10.);
-        let selected = selector.most_needed_segment(ended(), ended(), &[]);
+        let selected = selector.select_single_type(ended(), ended(), &[]);
         assert_eq!(
             selected
                 .needed_segments()
@@ -1556,7 +1609,7 @@ mod tests {
         for (position, expected_start) in [(0., 0.), (3.8, 0.), (4., 4.), (12.1, 12.), (12.1, 12.)]
         {
             selector.advance_position(position);
-            let selected = selector.most_needed_segment(
+            let selected = selector.select_single_type(
                 candidate(list, &context),
                 candidate(list, &context),
                 &[],
@@ -1583,11 +1636,11 @@ mod tests {
         let context = SegmentQualityContext::new(1., test_playlist_id(1));
         let mut selector = NextSegmentSelector::new(0.);
         // Establish the playlist before validating media, as during playback.
-        selector.most_needed_segment(candidate(list, &context), candidate(list, &context), &[]);
+        selector.select_single_type(candidate(list, &context), candidate(list, &context), &[]);
         for (validated_index, expected_start) in [(5, 8.), (0, 8.)] {
             selector.advance_position(10.);
             validate(&mut selector, &list.media()[validated_index], &context);
-            let selected = selector.most_needed_segment(
+            let selected = selector.select_single_type(
                 candidate(list, &context),
                 candidate(list, &context),
                 &[],
@@ -1606,7 +1659,7 @@ mod tests {
         // Nothing from the late validation was observed: a restart can retry it.
         selector.restart_from_position(0.);
         let selected =
-            selector.most_needed_segment(candidate(list, &context), candidate(list, &context), &[]);
+            selector.select_single_type(candidate(list, &context), candidate(list, &context), &[]);
         assert_eq!(
             selected
                 .needed_segments()
@@ -1642,7 +1695,7 @@ mod tests {
             .collect();
         let mut selector = NextSegmentSelector::new(0.);
 
-        let first = selector.most_needed_segment(
+        let first = selector.select_single_type(
             candidate(best_list, &addition_candidate),
             candidate(safe_list, &replacement_candidate),
             &inventory,
@@ -1658,7 +1711,7 @@ mod tests {
             &addition_candidate,
         );
 
-        let refreshed = selector.most_needed_segment(
+        let refreshed = selector.select_single_type(
             candidate(best_list, &addition_candidate),
             candidate(best_list, &replacement_candidate),
             &inventory,
@@ -1698,7 +1751,7 @@ mod tests {
         // Validate a later segment first: this must not suppress earlier untried segments.
         validate(&mut selector, &list.media()[4], &replacement_candidate);
         for expected_start in [8., 12., 20.] {
-            let selected = selector.most_needed_segment(
+            let selected = selector.select_single_type(
                 candidate(list, &addition_candidate),
                 candidate(list, &replacement_candidate),
                 &inventory,
@@ -1714,7 +1767,7 @@ mod tests {
         }
 
         let changed_best = SegmentQualityContext::new(4., test_playlist_id(4));
-        let stale = selector.most_needed_segment(
+        let stale = selector.select_single_type(
             candidate(list, &changed_best),
             SegmentSelectionCandidate {
                 variant_id: 20,
@@ -1729,7 +1782,7 @@ mod tests {
         // The lower-quality data still covers all replacement attempts.
         selector.check_for_removed_data(&[(0., 24.)]);
         selector.restart_from_position(0.);
-        let retry = selector.most_needed_segment(
+        let retry = selector.select_single_type(
             candidate(list, &addition_candidate),
             candidate(list, &replacement_candidate),
             &inventory,
@@ -1769,27 +1822,27 @@ mod tests {
             .collect();
         let mut selector = NextSegmentSelector::new(0.);
         let replacement = selector
-            .most_needed_segment(candidate(list, &high), candidate(list, &high), &inventory)
+            .select_single_type(candidate(list, &high), candidate(list, &high), &inventory)
             .needed_segments
             .unwrap()
             .media_segment
             .unwrap()
             .0;
         assert_eq!(replacement.start(), 8.);
-        validate(&mut selector, replacement, &high);
+        validate(&mut selector, &replacement, &high);
 
         // Throughput no longer permits replacements, but BOLA still permits high additions.
         let addition = selector
-            .most_needed_segment(candidate(list, &high), candidate(list, &low), &inventory)
+            .select_single_type(candidate(list, &high), candidate(list, &low), &inventory)
             .needed_segments
             .unwrap()
             .media_segment
             .unwrap()
             .0;
         assert_eq!(addition.start(), 24.);
-        validate(&mut selector, addition, &high);
+        validate(&mut selector, &addition, &high);
         let following = selector
-            .most_needed_segment(candidate(list, &high), candidate(list, &low), &inventory)
+            .select_single_type(candidate(list, &high), candidate(list, &low), &inventory)
             .needed_segments
             .unwrap()
             .media_segment
@@ -1799,7 +1852,7 @@ mod tests {
 
         // Recovery may resume replacements without losing the ability to return to additions.
         let replacement = selector
-            .most_needed_segment(candidate(list, &high), candidate(list, &high), &inventory)
+            .select_single_type(candidate(list, &high), candidate(list, &high), &inventory)
             .needed_segments
             .unwrap()
             .media_segment
@@ -1835,7 +1888,7 @@ mod tests {
             .collect();
         let mut selector = NextSegmentSelector::new(0.);
 
-        let replacement = selector.most_needed_segment(
+        let replacement = selector.select_single_type(
             SegmentSelectionCandidate {
                 variant_id: 30,
                 context: addition_candidate,
@@ -1853,9 +1906,9 @@ mod tests {
         assert_eq!(replacement.playlist_to_refresh, test_playlist_id(2));
         let replacement = replacement.needed_segments.unwrap();
         assert_eq!(replacement.variant_id, 20);
-        assert_eq!(replacement.media_segment.unwrap().0.start(), 8.);
+        assert_eq!(replacement.media_segment().unwrap().0.start(), 8.);
 
-        let repeated = selector.most_needed_segment(
+        let repeated = selector.select_single_type(
             candidate(list, &addition_candidate),
             candidate(list, &replacement_candidate),
             &inventory,
@@ -1873,10 +1926,10 @@ mod tests {
 
         validate(
             &mut selector,
-            replacement.media_segment.unwrap().0,
+            replacement.media_segment().unwrap().0,
             &replacement_candidate,
         );
-        let next = selector.most_needed_segment(
+        let next = selector.select_single_type(
             candidate(list, &addition_candidate),
             candidate(list, &replacement_candidate),
             &inventory,
@@ -1892,7 +1945,7 @@ mod tests {
         );
 
         selector.restart_from_position(0.);
-        let addition = selector.most_needed_segment(
+        let addition = selector.select_single_type(
             SegmentSelectionCandidate {
                 variant_id: 30,
                 context: addition_candidate,
@@ -1939,7 +1992,7 @@ mod tests {
             .collect();
         let mut selector = NextSegmentSelector::new(0.);
 
-        let while_missing = selector.most_needed_segment(
+        let while_missing = selector.select_single_type(
             candidate(list, &addition_candidate),
             SegmentSelectionCandidate {
                 variant_id: 20,
@@ -1954,7 +2007,7 @@ mod tests {
         assert_eq!(best_segment.variant_id(), 3);
         assert_eq!(best_segment.media_segment().unwrap().0.start(), 24.);
 
-        let after_load = selector.most_needed_segment(
+        let after_load = selector.select_single_type(
             candidate(list, &addition_candidate),
             SegmentSelectionCandidate {
                 variant_id: 20,
@@ -1995,7 +2048,7 @@ mod tests {
             .collect();
         let mut selector = NextSegmentSelector::new(0.);
 
-        let missing = selector.most_needed_segment(
+        let missing = selector.select_single_type(
             candidate(best_list, &addition_candidate),
             SegmentSelectionCandidate {
                 variant_id: 2,
@@ -2008,7 +2061,7 @@ mod tests {
         assert_eq!(missing.playlist_to_refresh(), test_playlist_id(2));
         assert_eq!(missing.needed_segments().unwrap().variant_id(), 3);
 
-        let inspected = selector.most_needed_segment(
+        let inspected = selector.select_single_type(
             candidate(best_list, &addition_candidate),
             candidate(safe_list, &replacement_candidate),
             &inventory,
@@ -2017,7 +2070,7 @@ mod tests {
         assert!(!selector
             .was_segment_validated(replacement_candidate.playlist_id(), &safe_list.media()[0]));
 
-        let repeated = selector.most_needed_segment(
+        let repeated = selector.select_single_type(
             candidate(best_list, &addition_candidate),
             SegmentSelectionCandidate {
                 variant_id: 2,
@@ -2036,7 +2089,7 @@ mod tests {
                 SegmentQualityContext::new(1., test_playlist_id(1)),
             )
         }));
-        let new_opportunity = selector.most_needed_segment(
+        let new_opportunity = selector.select_single_type(
             SegmentSelectionCandidate {
                 variant_id: addition_candidate.playlist_id().as_u32(),
                 context: addition_candidate,
@@ -2061,7 +2114,7 @@ mod tests {
         );
         assert_eq!(cached_segment.media_segment().unwrap().0.start(), 28.);
 
-        let replacement = selector.most_needed_segment(
+        let replacement = selector.select_single_type(
             candidate(best_list, &addition_candidate),
             candidate(safe_list, &replacement_candidate),
             &inventory,
@@ -2099,7 +2152,7 @@ mod tests {
             })
             .collect();
         let mut selector = NextSegmentSelector::new(0.);
-        let result = selector.most_needed_segment(
+        let result = selector.select_single_type(
             candidate(
                 best_playlist.playlist().segment_list(),
                 &SegmentQualityContext::new(3., test_playlist_id(3)),
@@ -2147,7 +2200,7 @@ mod tests {
             ),
         ];
 
-        let replacement = selector.most_needed_segment(
+        let replacement = selector.select_single_type(
             missing(&addition_candidate),
             missing(&replacement_candidate),
             &inventory,
@@ -2156,7 +2209,7 @@ mod tests {
         assert!(replacement.needed_segments.is_none());
         assert_eq!(selector.segment_cursor.current_cursor, 0.);
 
-        let addition = selector.most_needed_segment(
+        let addition = selector.select_single_type(
             missing(&addition_candidate),
             missing(&replacement_candidate),
             &[],
@@ -2205,36 +2258,36 @@ mod tests {
             let mut selectors = NextSegmentSelectors::new(0.);
             let selector = selectors.get_mut(MediaType::Video);
             let first = selector
-                .most_needed_segment(
+                .select_single_type(
                     candidate(list, &context),
                     candidate(list, &context),
                     &inventory,
                 )
                 .needed_segments
                 .unwrap();
-            let init_segment_id = first.init_segment.unwrap().id();
-            assert_eq!(first.media_segment.unwrap().1, Some(init_segment_id));
-            selector.validate_init(init_segment_id);
-            validate(selector, first.media_segment.unwrap().0, &context);
+            let init_segment_id = first.init_segment().unwrap().id();
+            assert_eq!(first.media_segment().unwrap().1, Some(init_segment_id));
+            selector.validate_init(context.playlist_id(), init_segment_id);
+            validate(selector, first.media_segment().unwrap().0, &context);
 
             selector.restart_from_position(seek_position - 0.2);
             let context =
                 SegmentQualityContext::new(2., test_playlist_id(if change_media { 3 } else { 2 }));
             let next = selector
-                .most_needed_segment(
+                .select_single_type(
                     candidate(list, &context),
                     candidate(list, &context),
                     &inventory,
                 )
                 .needed_segments
                 .unwrap();
-            assert_eq!(next.media_segment.unwrap().0.start(), expected_start);
+            assert_eq!(next.media_segment().unwrap().0.start(), expected_start);
             assert_eq!(next.init_segment.is_some(), change_media);
-            assert_eq!(next.media_segment.unwrap().1, Some(init_segment_id));
-            validate(selector, next.media_segment.unwrap().0, &context);
+            assert_eq!(next.media_segment().unwrap().1, Some(init_segment_id));
+            validate(selector, next.media_segment().unwrap().0, &context);
 
             let following = selector
-                .most_needed_segment(
+                .select_single_type(
                     candidate(list, &context),
                     candidate(list, &context),
                     &inventory,
@@ -2265,7 +2318,7 @@ mod tests {
         ];
         let higher_quality = SegmentQualityContext::new(2., test_playlist_id(2));
 
-        let result = selector.most_needed_segment(
+        let result = selector.select_single_type(
             SegmentSelectionCandidate {
                 variant_id: 3,
                 context: SegmentQualityContext::new(3., test_playlist_id(3)),
@@ -2299,7 +2352,7 @@ mod tests {
                 BufferedChunk::new_for_test(0., lead, low),
                 BufferedChunk::new_for_test(lead, lead + duration, low),
             ];
-            let result = selector.most_needed_segment(
+            let result = selector.select_single_type(
                 SegmentSelectionCandidate {
                     variant_id: 3,
                     context: SegmentQualityContext::new(3., test_playlist_id(3)),

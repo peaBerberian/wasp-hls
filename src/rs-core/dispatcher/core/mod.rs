@@ -26,7 +26,9 @@ use crate::{
         FinishedRequestType, PlaylistFileType, PlaylistRequestInfo, Requester, RetryResult,
         SegmentRequestInfo,
     },
-    segment_selector::{MostNeededSegmentInfo, NeededSegmentInfo, SegmentSelectionCandidate},
+    segment_selector::{
+        MostNeededSegmentInfo, NeededSegmentInfo, SegmentSelectionCandidate, SelectionInput,
+    },
     utils::{logger::*, url::Url},
 };
 
@@ -146,7 +148,17 @@ impl Dispatcher {
     // followed during backoff. Failure handling already makes that check.
     pub(super) fn on_retry_request(&mut self, id: TimerId) {
         if let Some(media_type) = self.requester.media_type_for_timer(id) {
-            if !self.check_requested_segment_still_needed(media_type) {
+            let recommendation = self.compute_optimal_variant();
+            let selected = self
+                .select_segments(recommendation)
+                .into_iter()
+                .find(|(ty, _)| *ty == media_type)
+                .and_then(|(_, selected)| selected);
+            if !self.check_requested_segment_still_needed(
+                media_type,
+                recommendation,
+                selected.as_ref(),
+            ) {
                 // NOTE: `check_requested_segment_still_needed` already takes care of removing
                 // the now unneeded resource from the `requester`
                 self.check_segments_to_request();
@@ -582,8 +594,8 @@ impl Dispatcher {
 
         let recommendation = self.compute_optimal_variant();
         let was_already_locked = self.requester.lock_segment_requests();
-        for media_type in [MediaType::Video, MediaType::Audio] {
-            self.schedule_next_segment_for_type(media_type, recommendation);
+        for (media_type, selected) in self.select_segments(recommendation) {
+            self.schedule_next_segment_for_type(media_type, recommendation, selected.as_ref());
         }
         // Selection can change while waiting for codecs, without scheduling a segment.
         // The API already filters unchanged variant announcements.
@@ -627,6 +639,28 @@ impl Dispatcher {
             current_variant_id,
             &self.playback_conditions(pl_store),
         )
+    }
+
+    fn select_segments(
+        &mut self,
+        recommendation: Option<AdaptiveVariantSelection>,
+    ) -> [(MediaType, Option<MostNeededSegmentInfo>); 2] {
+        let inputs = [MediaType::Video, MediaType::Audio].map(|media_type| {
+            let candidate = |variant_id| {
+                segment_selection_candidate_for_variant(
+                    variant_id,
+                    self.playlist_store.as_ref()?,
+                    media_type,
+                )
+            };
+            SelectionInput {
+                media_type,
+                addition: candidate(recommendation.map(|r| r.best_variant_id)),
+                replacement: candidate(recommendation.map(|r| r.safe_variant_id)),
+                inventory: self.media_element_ref.inventory(media_type),
+            }
+        });
+        self.segment_selectors.select(inputs)
     }
 
     /// Generate the `PlaybackConditions` object needed by the adaptive code according to current
@@ -954,8 +988,8 @@ impl Dispatcher {
 
         if self.ensure_ready_to_load_segments() {
             let recommendation = self.compute_optimal_variant();
-            for media_type in [MediaType::Video, MediaType::Audio] {
-                self.select_and_schedule_segment(media_type, recommendation);
+            for (media_type, selected) in self.select_segments(recommendation) {
+                self.schedule_segment(media_type, recommendation, selected.as_ref());
             }
             // XXX TODO: That's trash
             self.announce_current_variant();
@@ -979,14 +1013,30 @@ impl Dispatcher {
     /// only an urgent adaptive switch may replace a fetch in progress. Queued requests and
     /// requests waiting for retry are reconsidered for every switch.
     pub(super) fn check_requested_segments_still_needed(&mut self) {
-        for media_type in [MediaType::Audio, MediaType::Video] {
-            self.check_requested_segment_still_needed(media_type);
+        if ![MediaType::Video, MediaType::Audio]
+            .into_iter()
+            .any(|ty| self.requester.has_segment_request_pending(ty))
+        {
+            return;
+        }
+        let recommendation = self.compute_optimal_variant();
+        for (media_type, selected) in self.select_segments(recommendation) {
+            self.check_requested_segment_still_needed(
+                media_type,
+                recommendation,
+                selected.as_ref(),
+            );
         }
     }
 
     /// Return whether the pending request survives selection. Reconsider queued requests and
     /// requests waiting for retry even when a switch is nonurgent.
-    fn check_requested_segment_still_needed(&mut self, media_type: MediaType) -> bool {
+    fn check_requested_segment_still_needed(
+        &mut self,
+        media_type: MediaType,
+        recommendation: Option<AdaptiveVariantSelection>,
+        selected: Option<&MostNeededSegmentInfo>,
+    ) -> bool {
         if !self.requester.has_segment_request_pending(media_type) {
             return false;
         }
@@ -1033,7 +1083,7 @@ impl Dispatcher {
             return true;
         }
 
-        let Some(recommendation) = self.compute_optimal_variant() else {
+        let (Some(recommendation), Some(selected)) = (recommendation, selected) else {
             return true;
         };
         // TODO: A slow replacement of the final segment can delay end-of-stream even when
@@ -1044,22 +1094,7 @@ impl Dispatcher {
         {
             return true;
         }
-        let Some((addition_candidate, replacement_candidate)) =
-            segment_selection_candidates(pl_store, Some(recommendation), media_type)
-        else {
-            return true;
-        };
-
-        // Now just check that the current requests are still the ones we want
-        let selected = self
-            .segment_selectors
-            .get_mut(media_type)
-            .most_needed_segment(
-                addition_candidate,
-                replacement_candidate,
-                self.media_element_ref.inventory(media_type),
-            );
-        let Some(needed) = needed_before(&selected, wanted_position, goal_end) else {
+        let Some(needed) = needed_before(selected, wanted_position, goal_end) else {
             let refresh_id = selected.playlist_to_refresh();
             let waiting_for_playlist = pl_store.media_playlist(&refresh_id).is_none();
             self.follow_media_playlist(media_type, refresh_id);
@@ -1137,17 +1172,12 @@ impl Dispatcher {
         })
     }
 
-    /// Select and schedule the next initialization or media segment for `media_type`, using
-    /// the variant recommendation and current buffer inventory. Skip selection if a segment
-    /// request is already pending for this type.
-    ///
-    /// Update the active variant when needed and follow the playlist chosen for refreshing,
-    /// which may differ from the playlist supplying the selected segment. Playlist tracking
-    /// can change even when no segment is scheduled.
+    /// Keep a pending request between seeks, even if selection now prefers another segment.
     fn schedule_next_segment_for_type(
         &mut self,
         media_type: MediaType,
         recommendation: Option<AdaptiveVariantSelection>,
+        selected: Option<&MostNeededSegmentInfo>,
     ) {
         if self.requester.has_segment_request_pending(media_type) {
             // TODO: Between seeks, a pending request can still hide an earlier reload after
@@ -1163,50 +1193,31 @@ impl Dispatcher {
                 .set_expected_media(media_type, expected);
             return;
         }
-        self.select_and_schedule_segment(media_type, recommendation);
+        self.schedule_segment(media_type, recommendation, selected);
     }
 
-    /// Select what to load, replacing an ordinary pending request only when this selection
-    /// shows that a different resource (or no resource) is needed now.
-    fn select_and_schedule_segment(
+    fn schedule_segment(
         &mut self,
         media_type: MediaType,
         recommendation: Option<AdaptiveVariantSelection>,
+        selected: Option<&MostNeededSegmentInfo>,
     ) {
         if self.has_pending_probe(media_type) {
             self.media_element_ref
                 .set_expected_media(media_type, ExpectedMedia::Unknown);
             return;
         }
-        let Some(pl_store) = self.playlist_store.as_ref() else {
+        let Some(selected) = selected else {
             self.media_element_ref
                 .set_expected_media(media_type, ExpectedMedia::Unknown);
             return;
         };
-        let Some((addition_candidate, replacement_candidate)) =
-            segment_selection_candidates(pl_store, recommendation, media_type)
-        else {
-            self.media_element_ref
-                .set_expected_media(media_type, ExpectedMedia::Unknown);
-            return;
-        };
-        let addition_playlist_id = addition_candidate.context.playlist_id();
-        let replacement_playlist_id = replacement_candidate.context.playlist_id();
-        let addition_variant_id = addition_candidate.variant_id;
-        let addition_context = addition_candidate.context;
-        let replacement_context = replacement_candidate.context;
-        let wanted_position = self.media_element_ref.wanted_position();
-        let goal_end = self.buffer_goal_end();
-        let selected = self
-            .segment_selectors
-            .get_mut(media_type)
-            .most_needed_segment(
-                addition_candidate,
-                replacement_candidate,
-                self.media_element_ref.inventory(media_type),
-            );
         let refresh_id = selected.playlist_to_refresh();
-        let needed_now = needed_before(&selected, wanted_position, goal_end);
+        let needed_now = needed_before(
+            selected,
+            self.media_element_ref.wanted_position(),
+            self.buffer_goal_end(),
+        );
         let request_pending = self.requester.has_segment_request_pending(media_type);
         let keep_request = request_pending
             && match needed_now {
@@ -1241,34 +1252,17 @@ impl Dispatcher {
         };
         self.media_element_ref
             .set_expected_media(media_type, expected);
-        // Own the proposed metadata before following, which may request another playlist.
-        // Only one resource is loaded at a time: initialization first, otherwise media.
-        let needed = needed_now.map(|needed| {
-            let (init, media) = if let Some(init) = needed.init_segment() {
-                (Some(init.clone()), None)
-            } else {
-                (
-                    None,
-                    needed
-                        .media_segment()
-                        .map(|(media, init_segment_id)| (media.clone(), init_segment_id)),
-                )
-            };
-            (needed.variant_id(), init, media, needed.known_gap_start())
-        });
         if request_pending {
             self.abort_segment_requests_with_type(media_type);
         }
         self.follow_media_playlist(media_type, refresh_id);
-        let Some((variant_id, init, media, known_gap_start)) = needed else {
+        let Some(needed) = needed_now else {
             self.ready_probe_segments.clear_media_type(media_type);
             return;
         };
-        let (playlist_id, quality_context) = if variant_id == addition_variant_id {
-            (addition_playlist_id, addition_context)
-        } else {
-            (replacement_playlist_id, replacement_context)
-        };
+        let variant_id = needed.variant_id();
+        let quality_context = needed.context;
+        let playlist_id = quality_context.playlist_id();
 
         let Some(pl_store) = self.playlist_store.as_mut() else {
             return;
@@ -1291,9 +1285,7 @@ impl Dispatcher {
             let changed_media_types = pl_store.set_variant(variant_id);
             for changed_type in changed_media_types {
                 self.ready_probe_segments.clear_media_type(changed_type);
-                if recommendation.is_some_and(|selection| {
-                    self.should_interrupt_download(changed_type, selection)
-                }) {
+                if recommendation.is_some_and(|r| self.should_interrupt_download(changed_type, r)) {
                     self.abort_segment_requests_with_type(changed_type);
                 }
                 // Selection already chose this type's refresh target. It may differ from
@@ -1308,11 +1300,11 @@ impl Dispatcher {
             return;
         }
 
-        if let Some(init) = init {
+        if let Some(init) = needed.init_segment() {
             if let Some(data) =
                 self.take_probe_segment_data(media_type, init.url(), init.byte_range())
             {
-                self.on_init_segment_loaded(data, media_type, init.id());
+                self.on_init_segment_loaded(data, media_type, playlist_id, init.id());
                 return;
             }
             let req_id = self
@@ -1320,11 +1312,12 @@ impl Dispatcher {
                 .insert(PendingSegmentRequest::Init {
                     variant_id,
                     media_type,
+                    playlist_id,
                     init_segment_id: init.id(),
                 });
             self.requester
                 .request_init_segment(media_type, init.url(), init.byte_range(), req_id);
-        } else if let Some((media, init_segment_id)) = media {
+        } else if let Some((media, init_segment_id)) = needed.media_segment() {
             if let Some(data) =
                 self.take_probe_segment_data(media_type, media.url(), media.byte_range())
             {
@@ -1346,10 +1339,10 @@ impl Dispatcher {
                     init_segment_id,
                     quality_context,
                     sequence_info: media.sequence_info(),
-                    known_gap_start,
+                    known_gap_start: needed.known_gap_start(),
                 });
             self.requester
-                .request_media_segment(media_type, &media, req_id);
+                .request_media_segment(media_type, media, req_id);
             self.media_element_ref
                 .set_expected_media(media_type, ExpectedMedia::From(media.start()));
         }
@@ -1489,13 +1482,14 @@ impl Dispatcher {
             }
             PendingSegmentRequest::Init {
                 media_type: req_media_type,
+                playlist_id,
                 init_segment_id,
                 ..
             } => {
                 if Some(req_media_type) != media_type {
                     log_warn!("Loaded init segment with mismatched media type context.");
                 }
-                self.on_init_segment_loaded(result, req_media_type, init_segment_id);
+                self.on_init_segment_loaded(result, req_media_type, playlist_id, init_segment_id);
             }
             PendingSegmentRequest::Probe {
                 probe_segment,
@@ -1564,7 +1558,13 @@ impl Dispatcher {
         }
     }
 
-    fn on_init_segment_loaded(&mut self, data: JsMemoryBlob, media_type: MediaType, init_id: f64) {
+    fn on_init_segment_loaded(
+        &mut self,
+        data: JsMemoryBlob,
+        media_type: MediaType,
+        playlist_id: MediaPlaylistPermanentId,
+        init_id: f64,
+    ) {
         match self.media_element_ref.push_init_segment(media_type, data) {
             Err(x) => {
                 // TODO: When the initialization segment is invalid ISOBMFF, we could fall back to
@@ -1583,7 +1583,7 @@ impl Dispatcher {
             Ok(()) => self
                 .segment_selectors
                 .get_mut(media_type)
-                .validate_init(init_id),
+                .validate_init(playlist_id, init_id),
         }
 
         self.check_segments_to_request();
@@ -1602,26 +1602,6 @@ impl Dispatcher {
     fn buffer_goal_end(&self) -> f64 {
         self.media_element_ref.wanted_position() + self.buffer_goal.max(0.)
     }
-}
-
-fn segment_selection_candidates(
-    playlist_store: &PlaylistStore,
-    recommendation: Option<AdaptiveVariantSelection>,
-    media_type: MediaType,
-) -> Option<(SegmentSelectionCandidate<'_>, SegmentSelectionCandidate<'_>)> {
-    let recommendation = normalize_abr_selection(playlist_store, recommendation, media_type);
-    Some((
-        segment_selection_candidate_for_variant(
-            recommendation.map(|selection| selection.best_variant_id),
-            playlist_store,
-            media_type,
-        )?,
-        segment_selection_candidate_for_variant(
-            recommendation.map(|selection| selection.safe_variant_id),
-            playlist_store,
-            media_type,
-        )?,
-    ))
 }
 
 fn segment_selection_candidate_for_variant(
@@ -1653,36 +1633,6 @@ fn segment_selection_candidate_for_variant(
     }
 }
 
-/// Keep audio and video variant choices compatible whether segment selection uses Adaptive's
-/// "best" or "safe" candidate for any `media_type`.
-///
-/// If any of those candidates for one `media_type` leads to the need to select a different
-/// playlist for an other media type, use the safe variant also for "best".
-///
-/// This allows to ensure a single logical variant is considered at once for all media types,
-/// keeping the dispatcher's choices within declared HLS combinations and letting other modules
-/// track a single selected variant.
-///
-/// TODO: Abort in-flight requests for incompatible variant if not compatible with a new
-/// considered-one? Or maybe not, to ponder.
-fn normalize_abr_selection(
-    pl_store: &PlaylistStore,
-    recommendation: Option<AdaptiveVariantSelection>,
-    media_type: MediaType,
-) -> Option<AdaptiveVariantSelection> {
-    let mut selection = recommendation?;
-    let other_type = match media_type {
-        MediaType::Video => MediaType::Audio,
-        MediaType::Audio => MediaType::Video,
-    };
-    if pl_store.media_playlist_id_for_variant(selection.best_variant_id, other_type)
-        != pl_store.media_playlist_id_for_variant(selection.safe_variant_id, other_type)
-    {
-        selection.best_variant_id = selection.safe_variant_id;
-    }
-    Some(selection)
-}
-
 /// Set the current MediaSource's duration according to the content stored in the given
 /// PlaylistStore.
 ///
@@ -1706,7 +1656,7 @@ fn sync_media_source_duration(pl_store: &PlaylistStore, media_element: &MediaEle
 fn request_matches_selection(
     requester: &Requester,
     media_type: MediaType,
-    needed: &NeededSegmentInfo<'_>,
+    needed: &NeededSegmentInfo,
 ) -> bool {
     if let Some(init) = needed.init_segment() {
         requester.is_requesting_segment(media_type, init.url(), init.byte_range())
@@ -1719,11 +1669,11 @@ fn request_matches_selection(
 
 /// Return the selected segments only if they start before `goal_end` for the buffer goal (see
 /// `goal_start`), in playlist seconds.
-fn needed_before<'s, 'a>(
-    selected: &'s MostNeededSegmentInfo<'a>,
+fn needed_before(
+    selected: &MostNeededSegmentInfo,
     wanted_position: f64,
     goal_end: f64,
-) -> Option<&'s NeededSegmentInfo<'a>> {
+) -> Option<&NeededSegmentInfo> {
     selected.needed_segments().filter(|needed| {
         needed.media_segment().is_some_and(|(media, _)| {
             let start = goal_start(media.start(), needed.known_gap_start(), wanted_position);
@@ -1755,17 +1705,48 @@ fn starts_before_goal_end(start: f64, goal_end: f64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        normalize_abr_selection, segment_selection_candidate_for_variant, Dispatcher,
-        PlayerReadyState,
-    };
+    use super::{segment_selection_candidate_for_variant, Dispatcher, PlayerReadyState};
     use crate::{
+        adaptive::AdaptiveVariantSelection,
         bindings::{JsTimeRanges, MediaType, PlaybackTickReason},
         media_element::MediaObservation,
         parser::PlaylistSequenceInfo,
         playlist_store::PlaylistStore,
+        segment_selector::{MostNeededSegmentInfo, NextSegmentSelectors, SelectionInput},
         utils::url::Url,
     };
+
+    /// Select for both types, as the dispatcher does, and keep `media_type`'s result.
+    fn selected_for(
+        dispatcher: &mut Dispatcher,
+        media_type: MediaType,
+        recommendation: Option<AdaptiveVariantSelection>,
+    ) -> Option<MostNeededSegmentInfo> {
+        dispatcher
+            .select_segments(recommendation)
+            .into_iter()
+            .find(|(ty, _)| *ty == media_type)
+            .and_then(|(_, selected)| selected)
+    }
+
+    fn schedule(
+        dispatcher: &mut Dispatcher,
+        media_type: MediaType,
+        recommendation: Option<AdaptiveVariantSelection>,
+    ) {
+        let selected = selected_for(dispatcher, media_type, recommendation);
+        dispatcher.schedule_next_segment_for_type(media_type, recommendation, selected.as_ref());
+    }
+
+    fn still_needed(dispatcher: &mut Dispatcher, media_type: MediaType) -> bool {
+        let recommendation = dispatcher.compute_optimal_variant();
+        let selected = selected_for(dispatcher, media_type, recommendation);
+        dispatcher.check_requested_segment_still_needed(
+            media_type,
+            recommendation,
+            selected.as_ref(),
+        )
+    }
 
     #[test]
     fn initial_audio_preferences_skip_unused_groups() {
@@ -1825,7 +1806,7 @@ video.m3u8
     }
 
     #[test]
-    fn additions_use_safe_when_the_other_playlist_differs() {
+    fn additions_use_the_same_variant_even_when_both_playlists_differ() {
         for shared_audio in [false, true] {
             let high_group = if shared_audio { "low" } else { "high" };
             let manifest = format!(
@@ -1834,29 +1815,30 @@ video.m3u8
             let mut pl_store = selected_playlist(manifest.as_bytes());
             let low = pl_store.available_variants()[0].id();
             let high = pl_store.available_variants()[1].id();
-            let recommendation = Some(crate::adaptive::AdaptiveVariantSelection {
-                best_variant_id: high,
-                safe_variant_id: low,
+            let inputs = [MediaType::Video, MediaType::Audio].map(|media_type| {
+                let replacement =
+                    segment_selection_candidate_for_variant(Some(low), &pl_store, media_type);
+                assert!(replacement.as_ref().unwrap().playlist.is_none());
+                SelectionInput {
+                    media_type,
+                    addition: segment_selection_candidate_for_variant(
+                        Some(high),
+                        &pl_store,
+                        media_type,
+                    ),
+                    replacement,
+                    inventory: &[],
+                }
             });
-            let video_selection =
-                normalize_abr_selection(&pl_store, recommendation, MediaType::Video).unwrap();
-            assert_eq!(video_selection.safe_variant_id, low);
-            assert_eq!(
-                video_selection.best_variant_id,
-                if shared_audio { high } else { low }
-            );
-            let safe = segment_selection_candidate_for_variant(
-                Some(video_selection.safe_variant_id),
-                &pl_store,
-                MediaType::Video,
-            )
-            .unwrap();
-            // A missing playlist stays eligible and can be refreshed by the caller.
-            assert!(safe.playlist.is_none());
-            let audio_selection =
-                normalize_abr_selection(&pl_store, recommendation, MediaType::Audio).unwrap();
-            assert_eq!(audio_selection.safe_variant_id, low);
-            assert_eq!(audio_selection.best_variant_id, low);
+            // Without a replacement, both types follow the best variant's playlists.
+            for (media_type, selected) in NextSegmentSelectors::new(0.).select(inputs) {
+                assert_eq!(
+                    selected.unwrap().playlist_to_refresh(),
+                    pl_store
+                        .media_playlist_id_for_variant(high, media_type)
+                        .unwrap()
+                );
+            }
             let old_audio = *pl_store
                 .current_media_playlist_id(MediaType::Audio)
                 .unwrap();
@@ -1907,7 +1889,7 @@ video.m3u8
         store.assume_variant_supported_for_test(low);
         store.assume_variant_supported_for_test(high);
         store.set_variant(low);
-        let recommendation = Some(crate::adaptive::AdaptiveVariantSelection {
+        let recommendation = Some(AdaptiveVariantSelection {
             best_variant_id: high,
             safe_variant_id: low,
         });
@@ -1916,7 +1898,7 @@ video.m3u8
         dispatcher.playlist_store = Some(store);
         dispatcher.requester.lock_segment_requests();
 
-        dispatcher.schedule_next_segment_for_type(MediaType::Video, recommendation);
+        schedule(&mut dispatcher, MediaType::Video, recommendation);
         assert_eq!(
             dispatcher
                 .playlist_store
@@ -1925,7 +1907,7 @@ video.m3u8
                 .current_variant_id(),
             Some(low)
         );
-        dispatcher.schedule_next_segment_for_type(MediaType::Audio, recommendation);
+        schedule(&mut dispatcher, MediaType::Audio, recommendation);
         assert_eq!(
             dispatcher
                 .playlist_store
@@ -2141,9 +2123,10 @@ video.m3u8
             dispatcher
                 .requester
                 .request_media_segment(MediaType::Audio, &old_audio, request_id);
-            dispatcher.schedule_next_segment_for_type(
+            schedule(
+                &mut dispatcher,
                 MediaType::Video,
-                Some(crate::adaptive::AdaptiveVariantSelection {
+                Some(AdaptiveVariantSelection {
                     best_variant_id: variant_ids[0],
                     safe_variant_id: variant_ids[0],
                 }),
@@ -2218,13 +2201,10 @@ video.m3u8
             dispatcher
                 .requester
                 .request_media_segment(MediaType::Video, &segment, 123);
-            assert_eq!(
-                dispatcher.check_requested_segment_still_needed(MediaType::Video),
-                survives
-            );
+            assert_eq!(still_needed(&mut dispatcher, MediaType::Video), survives);
             if survives {
                 // Repeated ticks must not keep cancelling and reselecting the 38–40 segment.
-                assert!(dispatcher.check_requested_segment_still_needed(MediaType::Video));
+                assert!(still_needed(&mut dispatcher, MediaType::Video));
                 assert!(dispatcher.requester.is_requesting_segment(
                     MediaType::Video,
                     segment.url(),
@@ -2280,7 +2260,7 @@ video.m3u8
                 .advance_position(position - super::SEGMENT_SELECTION_MARGIN);
             dispatcher.check_requested_segments_still_needed();
             let recommendation = dispatcher.compute_optimal_variant();
-            dispatcher.schedule_next_segment_for_type(MediaType::Video, recommendation);
+            schedule(&mut dispatcher, MediaType::Video, recommendation);
             assert_eq!(
                 dispatcher
                     .requester
@@ -2289,7 +2269,7 @@ video.m3u8
                     .start(),
                 expected_start
             );
-            assert!(dispatcher.check_requested_segment_still_needed(MediaType::Video));
+            assert!(still_needed(&mut dispatcher, MediaType::Video));
         }
     }
 
@@ -2354,7 +2334,7 @@ video.m3u8
                     .advance_position(4. - super::SEGMENT_SELECTION_MARGIN);
                 dispatcher.check_requested_segments_still_needed();
                 let recommendation = dispatcher.compute_optimal_variant();
-                dispatcher.schedule_next_segment_for_type(MediaType::Video, recommendation);
+                schedule(&mut dispatcher, MediaType::Video, recommendation);
                 let pending_start = |dispatcher: &Dispatcher| {
                     dispatcher
                         .requester
@@ -2414,7 +2394,7 @@ video.m3u8
             .request_media_segment(MediaType::Video, &segment, 123);
         assert!(dispatcher.compute_optimal_variant().is_none());
         dispatcher.check_requested_segments_still_needed();
-        assert!(dispatcher.check_requested_segment_still_needed(MediaType::Video));
+        assert!(still_needed(&mut dispatcher, MediaType::Video));
         assert!(dispatcher
             .requester
             .has_segment_request_pending(MediaType::Video));
@@ -2432,7 +2412,7 @@ video.m3u8
             crate::playlist_store::LockVariantResponse::VariantLocked { .. }
         ));
         // A previously computed recommendation must not bypass a newer lock.
-        dispatcher.schedule_next_segment_for_type(MediaType::Video, Some(recommendation));
+        schedule(&mut dispatcher, MediaType::Video, Some(recommendation));
         assert!(!dispatcher
             .requester
             .has_segment_request_pending(MediaType::Video));
@@ -2457,7 +2437,7 @@ video.m3u8
             .as_ref()
             .unwrap()
             .current_variant_id();
-        dispatcher.schedule_next_segment_for_type(MediaType::Video, None);
+        schedule(&mut dispatcher, MediaType::Video, None);
         assert!(!dispatcher
             .requester
             .has_segment_request_pending(MediaType::Video));
@@ -2507,7 +2487,7 @@ video.m3u8
             .unwrap();
         let expected_url = Url::new("https://example.com/best-seg.ts".into());
         dispatcher.requester.lock_segment_requests();
-        dispatcher.schedule_next_segment_for_type(MediaType::Video, Some(recommendation));
+        schedule(&mut dispatcher, MediaType::Video, Some(recommendation));
         assert!(dispatcher
             .requester
             .is_requesting_segment(MediaType::Video, &expected_url, None));
@@ -2599,10 +2579,21 @@ video.m3u8
                 )
             })
             .collect();
-        let selected = dispatcher
-            .segment_selectors
-            .get_mut(MediaType::Video)
-            .most_needed_segment(best, safe, &inventory);
+        let [(_, selected), _] = dispatcher.segment_selectors.select([
+            SelectionInput {
+                media_type: MediaType::Video,
+                addition: Some(best),
+                replacement: Some(safe),
+                inventory: &inventory,
+            },
+            SelectionInput {
+                media_type: MediaType::Audio,
+                addition: None,
+                replacement: None,
+                inventory: &[],
+            },
+        ]);
+        let selected = selected.unwrap();
         let needed = selected.needed_segments().unwrap();
         assert_eq!(needed.variant_id(), safe_variant);
         assert_eq!(needed.media_segment().unwrap().0.start(), 8.);

@@ -319,7 +319,15 @@ fn advance_awaiting_media_source_state(dispatcher: &mut Dispatcher) {
             })
         {
             let recommendation = dispatcher.compute_optimal_variant();
-            dispatcher.schedule_next_segment_for_type(media_type, recommendation);
+            for (ty, selected) in dispatcher.select_segments(recommendation) {
+                if ty == media_type {
+                    dispatcher.schedule_next_segment_for_type(
+                        ty,
+                        recommendation,
+                        selected.as_ref(),
+                    );
+                }
+            }
         }
     }
     dispatcher.check_segments_to_request();
